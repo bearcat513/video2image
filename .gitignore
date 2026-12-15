@@ -1,0 +1,5 @@
+# deps
+node_modules/
+video-2-image.sh
+.env
+data/
