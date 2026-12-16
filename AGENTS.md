@@ -5,7 +5,8 @@ A [Hono](https://hono.dev) app running on Bun. The Hono app is `src/index.ts` (d
 ## Run
 
 - `bun install`
-- `bun run dev` starts the server on http://localhost:3000 with hot reload. It is for humans; do not start it to check your work.
+- `bun run dev` starts the `pocketbase` Docker Compose service, then the server on http://localhost:3000 with hot reload. It is for humans; do not start it to check your work.
+- `bun run up` / `bun run down` start and stop the full Docker Compose stack (`pocketbase` + `app`). The app needs a running PocketBase and the `PB_SUPERUSER_*` variables from `.env` (see `.env.example`).
 
 ## Hono CLI
 

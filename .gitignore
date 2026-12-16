@@ -5,3 +5,16 @@ video-2-image.sh
 data/
 .DS_Store
 testing-content/
+models/
+
+# other env files (keep the example)
+.env.*
+!.env.example
+
+# local Claude Code settings
+.claude/settings.local.json
+
+# local PocketBase data, if run outside Docker
+pb_data/
+
+*.log

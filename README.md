@@ -1,301 +1,325 @@
 # video-2-image
 
 Turn a screen recording into a process guide: the server takes a screenshot of
-the video every few seconds and combines them into a single PDF.
+the video every few seconds, combines them into a single PDF, and transcribes
+the narration with [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
+Each guide can be downloaded as one zip.
 
-This is a REST API version of the `video-2-image.sh` script, built with
-[Hono](https://hono.dev) and running on [Bun](https://bun.sh). The API is
-protected by API keys, and every request is logged to a SQLite database
-(using Bun's built-in `bun:sqlite`).
+Built with [Hono](https://hono.dev) on [Bun](https://bun.sh), with
+[PocketBase](https://pocketbase.io) for the database, user accounts and file
+storage. It has two interfaces:
+
+- **A web UI** (server-rendered with `hono/jsx`). Users sign in, upload
+  recordings, view and download guides, and create or revoke their own API
+  keys.
+- **A REST API** under `/api`, protected by per-user API keys.
 
 ## Requirements
 
 - [Bun](https://bun.sh)
 - `ffmpeg`, to extract the screenshots
 - `magick` (ImageMagick 7), to build the PDF
+- `whisper-cli` ([whisper.cpp](https://github.com/ggml-org/whisper.cpp)) and a
+  speech model, to transcribe the audio. Optional: without them, guides are
+  made without a transcript
+- A [PocketBase](https://pocketbase.io/docs/) server (v0.23 or later)
 
 ```sh
-brew install ffmpeg imagemagick        # macOS
-sudo apt install ffmpeg imagemagick    # Debian / Ubuntu
+brew install ffmpeg imagemagick whisper-cpp   # macOS
+sudo apt install ffmpeg imagemagick           # Debian / Ubuntu (build whisper.cpp from source)
+bun run whisper-model                         # downloads models/ggml-base.en.bin (142 MB)
 ```
+
+The Docker image builds `whisper-cli` and includes the model, so none of this
+is needed with Docker Compose.
 
 ## Getting started
 
+### With Docker Compose
+
+`docker-compose.yml` runs two services:
+
+| Service | What it is | URL |
+| --- | --- | --- |
+| `pocketbase` | PocketBase, built from the official release (`pocketbase/Dockerfile`). Its data is in the `pb_data` volume | http://localhost:8090/_/ |
+| `app` | The Hono web UI and REST API, built from `Dockerfile`, with `ffmpeg` and ImageMagick | http://localhost:3000 |
+
+1. **Configure.** Copy `.env.example` to `.env` and set
+   `PB_SUPERUSER_EMAIL` and `PB_SUPERUSER_PASSWORD`. On startup the
+   `pocketbase` service creates this superuser, or resets its password if it
+   already exists. You can use it to sign in to the dashboard, and the app
+   signs in with it too.
+2. **Start.**
+
+   ```sh
+   bun run up        # docker compose up -d --build --wait
+   ```
+
+   `app` waits for `pocketbase` to be healthy, then creates its collections.
+3. **Create a user.** Open http://localhost:8090/_/, sign in as the superuser,
+   and add a record to **Collections → users** (email and password).
+4. **Open http://localhost:3000** and sign in as that user.
+
+Change the host ports with `APP_PORT` and `PB_PORT` in `.env`. To upgrade
+PocketBase, change `PB_VERSION` in `pocketbase/Dockerfile` and run
+`bun run up` again.
+
+### Scripts
+
+| Script | What it does |
+| --- | --- |
+| `bun run up` | Build and start both services, waiting until they're healthy |
+| `bun run down` | Stop both services (the `pb_data` volume is kept) |
+| `bun run logs` | Follow both services' logs (`bun run logs app` for one) |
+| `bun run dev` | Start the `pocketbase` service, then run the app locally with hot reload |
+| `bun run dev:app` | Run the app locally with hot reload, against a PocketBase you started yourself |
+| `bun run pocketbase` | Start only the `pocketbase` service |
+| `bun run start` | Run the app locally without hot reload |
+| `bun run api-key …` | Manage API keys from the command line (see [Authentication](#authentication)) |
+| `bun run api-key:docker …` | The same, inside the running `app` container |
+| `bun run whisper-model` | Download the speech model to `models/` for local development (skipped if it's there) |
+| `bun run migrate-sqlite …` | Import data from the SQLite version (see [Migrating](#migrating-from-the-sqlite-version)) |
+
+### Local development
+
+`bun run dev` starts PocketBase in Docker and runs the app on your machine with
+hot reload. The app uses `POCKETBASE_URL=http://127.0.0.1:8090` from `.env`, so
+don't run the `app` service at the same time (`docker compose stop app` if it
+is):
+
 ```sh
+cp .env.example .env    # fill in PB_SUPERUSER_EMAIL and PB_SUPERUSER_PASSWORD
 bun install
+bun run whisper-model   # once; transcription also needs whisper-cli (brew install whisper-cpp)
 bun run dev
 ```
 
-The server starts on http://localhost:3000 with hot reload. `GET /` lists the
-endpoints, and `GET /health` tells you whether `ffmpeg` and `magick` were found.
+Then create a user as in step 3 above, and open http://localhost:3000.
 
-Every `/api/*` endpoint needs an API key, so create one before calling them:
+Or run PocketBase without Docker, and the app with `bun run dev:app`:
 
-```sh
-bun run api-key create my-laptop
-```
+1. **Start PocketBase.** Download it from
+   [pocketbase.io](https://pocketbase.io/docs/), then run `./pocketbase serve`.
+   Open http://127.0.0.1:8090/_/ and create a superuser.
+2. **Create the app's superuser and a user.** In the PocketBase dashboard:
+   - Under **System → Superusers**, add a superuser for this app. You can reuse
+     the first one locally.
+   - Under **Collections → users**, add a user (email and password). That's
+     who signs in to the UI.
+3. **Configure and start the app.**
 
-See [Authentication](#authentication) for the details.
+   ```sh
+   cp .env.example .env      # fill in PB_SUPERUSER_EMAIL and PB_SUPERUSER_PASSWORD
+   bun install
+   bun run dev:app
+   ```
+
+   On startup the app signs in to PocketBase and creates its collections
+   (`guides`, `api_keys`, `requests`) if they don't exist.
+4. **Open http://localhost:3000.** Sign in as the user from step 2, upload a
+   recording, and create an API key under **API keys** to use the REST API.
+
+`GET /api` lists the endpoints, and `GET /health` tells you whether `ffmpeg`,
+`magick` and PocketBase are available. It also reports whether transcription is
+available, but it doesn't fail without it:
+`{"ok":true,"missing":[],"pocketbase":true,"transcription":{"available":true,"problem":null}}`.
 
 ### Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATA_DIR` | `./data` | Where uploads, screenshots, PDFs and the database are stored |
-| `DB_PATH` | `$DATA_DIR/app.db` | The SQLite database (API keys and the request log) |
+| `POCKETBASE_URL` | `http://127.0.0.1:8090` | Where PocketBase listens |
+| `PB_SUPERUSER_EMAIL` | (required) | A PocketBase superuser the app signs in as |
+| `PB_SUPERUSER_PASSWORD` | (required) | Its password |
+| `PORT` | `3000` | Port the app listens on |
+| `MAGICK_MEMORY_LIMIT` | `256MiB` | How much RAM ImageMagick may use while building a PDF. Past this (plus `MAGICK_MAP_LIMIT`) it uses a disk cache in the guide's temporary folder instead. Raise both on a server with plenty of memory for faster PDFs |
+| `MAGICK_MAP_LIMIT` | `512MiB` | How much memory-mapped space ImageMagick may use before the disk cache |
+| `WHISPER_MODEL` | `models/ggml-base.en.bin` | The whisper.cpp model file (the Docker image sets `/app/models/ggml-base.en.bin`) |
+| `WHISPER_LANGUAGE` | `en` | Spoken language, or `auto` to detect it. `.en` models only do English |
+| `WHISPER_THREADS` | all CPUs (max 8) | CPU threads for transcription |
+| `APP_URL` | (unset) | The public URL, accepted as an origin by the CSRF check. Only needed behind a proxy that strips `Sec-Fetch-Site` |
+
+Bun loads `.env` automatically. `.env` is git-ignored.
 
 ## Deployment
 
-The project ships with a `Dockerfile`, so it runs anywhere Docker does. The
-steps below cover [Coolify](https://coolify.io); plain Docker is at the end.
+`bun run up` (or `docker compose up -d --build`) on any Docker host runs the
+whole stack. Put a
+reverse proxy with HTTPS in front of port `3000`, and back up the `pb_data`
+volume. If you don't need the PocketBase dashboard from outside the server,
+remove `pocketbase`'s `ports` entry, or bind it to `127.0.0.1:8090:8090`.
 
-### What the image contains
+The app's `Dockerfile` stores nothing on disk, so the app needs no volume.
+PocketBase holds all the data. [coolify-deployment.md](coolify-deployment.md)
+covers deploying to [Coolify](https://coolify.io), with Compose or as two
+separate resources.
 
-- Alpine Linux with Bun, `ffmpeg` and ImageMagick 7 (with its PDF writer)
-- Production dependencies only; runs as the non-root `bun` user
-- Listens on port `3000`
-- Stores everything in `/app/data` (declared as a volume)
-- A `HEALTHCHECK` that calls `GET /health` every 30 seconds
-
-### Before you start
-
-- A running Coolify instance with a server attached
-- This project in a Git repository Coolify can reach (GitHub, GitLab, Gitea,
-  or any public repo). Commit `Dockerfile`, `.dockerignore`, `package.json`,
-  `bun.lock`, `tsconfig.json`, `src/` and `scripts/`.
-- A domain or subdomain pointing at the Coolify server, if you want HTTPS
-
-### Deploy to Coolify
-
-Menu names below are from Coolify v4 and may differ slightly between versions.
-
-1. **Create the resource.** In your project, choose **+ New → Application**
-   and select your Git source (a public repository, or a private one through
-   a GitHub App or deploy key). Pick the repository and branch.
-2. **Choose the build pack.** Set **Build Pack** to **Dockerfile**. Leave
-   **Base Directory** as `/` and **Dockerfile Location** as `/Dockerfile`.
-3. **Set the port.** Set **Ports Exposes** to `3000`.
-4. **Add a domain.** Under **Domains**, enter for example
-   `https://video2image.example.com`. Coolify's proxy routes it to port 3000
-   and issues a Let's Encrypt certificate.
-5. **Add persistent storage.** In **Persistent Storage**, add a volume:
-   - Name: `video2image-data` (any name)
-   - Destination path: `/app/data`
-
-   **Don't skip this.** Without it, every guide is deleted on each redeploy.
-6. **Environment variables** (optional). The defaults work, so you only need
-   these to change something:
-
-   | Variable | Default in image | Description |
-   | --- | --- | --- |
-   | `PORT` | `3000` | Port the server listens on. If you change it, change **Ports Exposes** to match |
-   | `DATA_DIR` | `/app/data` | Storage folder. Keep it on the persistent volume |
-   | `DB_PATH` | `/app/data/app.db` | SQLite database. Keep it on the persistent volume, or your API keys are lost on redeploy |
-
-7. **Health check** (optional). Coolify uses the image's own `HEALTHCHECK`. To
-   set one in Coolify instead, use path `/health` and port `3000`.
-8. **Deploy.** Click **Deploy** and watch the build log. The first build takes
-   a minute or two while it installs `ffmpeg` and ImageMagick.
-9. **Create an API key.** Open the application's **Terminal** in Coolify and
-   run:
-
-   ```sh
-   bun run api-key create <name>
-   ```
-
-   Copy the key it prints; it can't be shown again. The key is stored in the
-   database on the volume, so it survives redeploys.
-
-### Check the deployment
-
-```sh
-# Should return {"ok":true,"missing":[]}
-curl https://video2image.example.com/health
-
-# Upload a short recording and wait for the result
-curl -H "Authorization: Bearer $API_KEY" \
-  -F video=@recording.mov "https://video2image.example.com/api/guides?wait=true"
-```
-
-Then download the PDF from the `links.pdf` URL in the response (with the same
-`Authorization` header).
-
-### Updating
-
-Push to the deployed branch and click **Redeploy**, or turn on automatic
-deployments (a webhook or the GitHub App) to deploy on every push. Guides are
-kept across redeploys as long as the volume from step 5 is attached. A guide
-that is still processing when the container restarts is marked `failed`;
-upload it again.
-
-### Backups
-
-Everything (uploads, screenshots, PDFs, job metadata, and the SQLite database
-with API keys and the request log) is in the `/app/data` volume. Back up that
-volume, or set up Coolify's volume backups. The database runs in WAL mode, so
-copy `app.db` together with `app.db-wal` and `app.db-shm`, or take a
-consistent copy with `sqlite3 /app/data/app.db ".backup backup.db"`.
-To free space, delete old guides with `DELETE /api/guides/:id`. The request
-log grows with every request; see [Request log](#request-log) for how to trim it.
-
-### Security
-
-Every `/api/*` endpoint requires an API key (see
-[Authentication](#authentication)). `GET /` and `GET /health` stay public so
-health checks keep working.
-
-- Always use HTTPS (step 4), since the key is sent with every request.
-- Give each client its own key, so you can revoke one without affecting the
-  others and see who made each request in the request log.
-- All keys have full access: any valid key can list, download and delete
-  every guide.
-
-### Troubleshooting
-
-| Problem | Likely cause and fix |
-| --- | --- |
-| `401` with `Missing API key` or `Invalid or revoked API key` | Send `Authorization: Bearer <key>` or `X-API-Key: <key>`. Check the key with `bun run api-key list` (it shows the first characters and whether it's revoked). If keys vanished after a redeploy, the database isn't on the volume |
-| `/health` returns `503` with `missing` tools | The image wasn't built from this `Dockerfile`. Check that **Build Pack** is **Dockerfile**, not Nixpacks |
-| Uploads fail with `413` or the connection drops | The file is over Bun's 128 MB limit, or over a limit set on the proxy. Use a shorter recording, or compress it first (for example `ffmpeg -i in.mov -vcodec libx264 -crf 28 out.mp4`) |
-| Guide fails with `EACCES` / permission denied | The volume is a host bind mount owned by root. Use a Docker volume (as in step 5), or give the folder to uid `1000` (`chown -R 1000:1000 <host path>`) |
-| Guides disappear after a redeploy | No persistent storage is mounted at `/app/data` (step 5) |
-| `502 Bad Gateway` | **Ports Exposes** doesn't match `PORT`, or the container is still starting. Check the application logs |
-| Guide status is `failed` | Look at `error.message` and `error.details` in `GET /api/guides/:id`. Usually the upload isn't a valid video |
-
-### Plain Docker
+To run the app image on its own, pointed at an existing PocketBase:
 
 ```sh
 docker build -t video-2-image .
-docker run -d --name video-2-image \
-  -p 3000:3000 \
-  -v video2image-data:/app/data \
-  --restart unless-stopped \
-  video-2-image
+docker run -d --name video-2-image -p 3000:3000 \
+  -e POCKETBASE_URL=http://pocketbase:8090 \
+  -e PB_SUPERUSER_EMAIL=... -e PB_SUPERUSER_PASSWORD=... \
+  --restart unless-stopped video-2-image
 ```
 
-Then open http://localhost:3000/health, and create an API key:
-
-```sh
-docker exec -it video-2-image bun run api-key create <name>
-```
+Use HTTPS in production: passwords, session cookies and API keys travel with
+requests.
 
 ## How it works
 
-Each upload becomes a **guide** (a job) that goes through the same three steps
-as the shell script:
+Each upload becomes a **guide**, a record in PocketBase's `guides` collection,
+and goes through these steps:
 
-1. **Store the upload.** The video is saved in a new folder, `DATA_DIR/<id>/`.
-2. **Extract screenshots.** `ffmpeg` saves one PNG every `interval` seconds
-   (`-vf fps=1/<interval>`) as `frames/frame_0001.png`, `frame_0002.png`, ...
-3. **Build the PDF.** `magick` combines the screenshots, in order, into
-   `<video name>.pdf`.
+1. **Store the upload.** The video is saved on the guide record, with status
+   `queued`.
+2. **Extract screenshots.** In a temporary folder, `ffmpeg` saves one PNG every
+   `interval` seconds (`-vf fps=1/<interval>`).
+3. **Build the PDF.** `magick` combines the screenshots, in order, into one
+   PDF.
+4. **Transcribe**, at the same time as steps 2 and 3. `ffprobe` checks for an
+   audio track, `ffmpeg` extracts it as 16 kHz mono WAV, and `whisper-cli`
+   turns it into timed text (`.txt`, `.srt`, `.vtt`, plus the segments as
+   JSON).
 
-The job's status moves from `queued` to `processing`, then to `completed` or
-`failed`. If a step fails, the job keeps the error message and the tool's
-error output so you can see what went wrong (for example, an invalid video).
+The screenshots, the PDF and the transcript are uploaded to the guide record,
+and the temporary folder is deleted.
 
-By default `POST /api/guides` returns `202 Accepted` right away and the work
-continues in the background; poll `GET /api/guides/:id` until it is finished.
-Add `?wait=true` to make the request wait and return the finished job instead.
+Transcription never fails a guide. Its result is in `transcriptStatus`:
+`completed` (possibly with no speech), `no_audio`, or `failed` with
+`transcriptError` saying why. It's empty for guides made before transcription
+was added. In the UI each screenshot is captioned with the speech that starts
+between it and the next screenshot.
 
-### Storage
+The status moves from `queued` to `processing`, then to `completed` or
+`failed`. If a step fails, the guide keeps two things. `errorMessage` says which
+step failed, why, and what to try, for example *"Building the PDF failed:
+magick ran out of memory and was stopped by the system (exit code 137)…"* or
+*"Extracting screenshots failed: the upload isn't a valid video…"*.
+`errorDetails` holds the tool's own output or the storage error. The web UI
+shows both, and the API returns them as `error.message` and `error.details`.
 
-```
-data/
-  app.db              SQLite database: API keys and the request log
-  <id>/
-    job.json          job metadata (status, frame count, errors, timestamps)
-    input.mp4         the uploaded video
-    frames/           frame_0001.png, frame_0002.png, ...
-    My Recording.pdf  the process guide
-```
+ImageMagick would normally hold every screenshot of a guide in memory while it
+builds the PDF, and in a container with little RAM that gets it killed. Its
+memory is capped (see `MAGICK_MEMORY_LIMIT`), so large guides spill to disk
+instead and still finish. A guide that was still running when the server
+stopped is marked `failed` on the next start.
 
-Jobs are kept in memory and also written to `job.json`, so the list survives a
-server restart. A job that was still running when the server stopped is
-marked `failed` on the next start.
+### Zip downloads
+
+A finished guide can be downloaded as one zip: `<name>/<name>.pdf`,
+`<name>/screenshots/screenshot-001.png`, … and
+`<name>/transcript.{txt,srt,vtt}`. The original video isn't included. The zip
+is built while it downloads, streaming each file from PocketBase in turn, so
+it uses almost no memory or disk. Files are stored without recompression,
+since PNG and PDF are compressed already.
+
+### Data model (PocketBase)
+
+| Collection | Contents |
+| --- | --- |
+| `users` | PocketBase's built-in auth collection. Accounts are created by an admin in the dashboard; there is no public signup |
+| `guides` | `user`, `status`, `videoName`, `interval`, `frameCount`, `errorMessage`, `errorDetails`, `transcriptStatus`, `transcriptSegments` (JSON: `start`, `end`, `text`), `transcriptError`, `transcriptDetails`, and four protected file fields: `video`, `frames` (one PNG per screenshot, with 480px thumbnails), `pdf` and `transcript` (`.txt`, `.srt`, `.vtt`) |
+| `api_keys` | `user`, `name`, `prefix` (first characters), `keyHash` (SHA-256, hidden), `lastUsedAt`, `revokedAt` |
+| `requests` | The request log: `method`, `path`, `query`, `status`, `durationMs`, `apiKey`, `user`, `ip`, `userAgent`, `created` |
+
+Every guide and key belongs to a user. Deleting a user deletes their guides
+and keys; their request log entries are kept.
+
+The app talks to PocketBase as a superuser and checks ownership itself.
+PocketBase's own API rules are locked down: users may list and view their own
+`guides` and `api_keys` (key hashes stay hidden), and only superusers may write
+anything or read `requests`. Files are **protected**, so they can't be
+downloaded straight from PocketBase without a file token. The app streams them
+to their owner instead.
+
+The app creates these collections on startup, and adds fields that are missing
+from existing ones. It doesn't change fields, rules or indexes you edit in the
+dashboard.
 
 ### Authentication
 
-Every `/api/*` request must carry an API key, in either header:
+**Web UI.** Users sign in with their PocketBase email and password. The
+PocketBase auth token is kept in an `httpOnly`, `SameSite=Lax` cookie and
+refreshed as it is used. Form posts are protected against CSRF by Hono's
+`csrf()` middleware.
+
+**REST API.** Every `/api/*` request except `GET /api` must carry an API key,
+in either header:
 
 ```
 Authorization: Bearer v2i_...
 X-API-Key: v2i_...
 ```
 
-Without a valid key the API returns `401`. `GET /` and `GET /health` don't
-need a key.
-
-Manage keys from the command line (in Docker, prefix with
-`docker exec -it <container>`):
+A key sees and manages only its owner's guides. Without a valid key the API
+returns `401`. Create and revoke keys on the **API keys** page, or from the
+command line. With Compose, use `bun run api-key:docker` instead, to run it
+inside the `app` container:
 
 ```sh
-bun run api-key create <name>   # prints a new key once; it can't be shown again
-bun run api-key list            # id, name, first characters, created, last used, status
-bun run api-key revoke <id>     # the key stops working immediately
+bun run api-key create <user-email> <name>   # prints a new key once
+bun run api-key list [user-email]            # id, owner, name, prefix, created, last used, status
+bun run api-key revoke <id>                  # the key stops working immediately
 ```
 
-Keys start with `v2i_`. The database stores only a SHA-256 hash of each key
-and its first few characters (so you can tell keys apart), never the key
-itself. A lost key can't be recovered: revoke it and create a new one.
+Keys start with `v2i_`. Only a SHA-256 hash of each key and its first few
+characters are stored, never the key itself. A lost key can't be recovered:
+revoke it and create a new one.
 
 ### Request log
 
-Every request, including rejected ones, is written to the `requests` table in
-the SQLite database:
+Every request, including rejected ones, is written to the `requests`
+collection in the background. Browse and filter it in the PocketBase
+dashboard, or query it with the PocketBase API as a superuser, for example
+`filter=status=401` for failed authentication. It's never trimmed
+automatically. If writing an entry fails, the error is printed and the request
+still completes.
 
-| Column | Description |
-| --- | --- |
-| `created_at` | When the request arrived (UTC, ISO 8601) |
-| `method`, `path`, `query` | What was requested |
-| `status` | The response status |
-| `duration_ms` | How long the server took to respond |
-| `api_key_id` | The key used (`NULL` if there was no valid key); joins to `api_keys.id` |
-| `ip` | The client IP, from `X-Forwarded-For` if a proxy set it |
-| `user_agent` | The client's `User-Agent` header |
+### Migrating from the SQLite version
 
-Query it with the `sqlite3` CLI, for example:
+Earlier versions stored API keys and the request log in `data/app.db`, and
+guides in `data/<uuid>/`. To copy keys and guides into PocketBase:
 
 ```sh
-# Requests per key in the last day
-sqlite3 data/app.db "
-  SELECT k.name, count(*) AS requests
-  FROM requests r LEFT JOIN api_keys k ON k.id = r.api_key_id
-  WHERE r.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')
-  GROUP BY k.name ORDER BY requests DESC"
-
-# Recent failed authentication attempts
-sqlite3 data/app.db "SELECT created_at, ip, path FROM requests WHERE status = 401 ORDER BY id DESC LIMIT 20"
-
-# Trim entries older than 90 days
-sqlite3 data/app.db "DELETE FROM requests WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-90 days')"
+bun run migrate-sqlite <owner-email> [data-dir]
 ```
 
-The log is never trimmed automatically. If writing a log entry fails, the
-error is printed and the request still completes.
-
-### Differences from the shell script
-
-- The video is uploaded instead of read from a local path, so the output is
-  stored in `DATA_DIR` rather than next to the video.
-- The screenshot interval can be set per upload (the script always uses 2
-  seconds).
+Everything is assigned to the user `<owner-email>`. Keys keep working, because
+their hashes are copied, and keys already in PocketBase are skipped. Guides
+aren't de-duplicated, so run the script once. The request log isn't copied,
+and migrated records get the migration time as their creation date. Once it's
+done, `data/` can be deleted.
 
 ## API
 
-All `/api/*` endpoints require an API key (see
-[Authentication](#authentication)); without one they return `401`.
+All `/api/*` endpoints except `GET /api` and `GET /api/openapi.json` require
+an API key (see [Authentication](#authentication)); without one they return
+`401`. Ids are PocketBase record ids (15 characters, `a-z0-9`).
+
+Interactive API docs (Swagger UI) are at **`/docs`**, generated from the
+OpenAPI 3.1 spec at `/api/openapi.json`. Click **Authorize**, paste an API key,
+and try requests from the page. The spec comes from the same Zod schemas that
+validate requests (`@hono/zod-openapi`), so it can't drift from the code; it
+also works with client generators. Invalid input gets `400` with
+`{"error":"Validation failed","issues":[{"slot":"query","issues":[{"message":"…","path":"format"}]}]}`.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/` | Lists the endpoints (no key needed) |
-| GET | `/health` | Checks that `ffmpeg` and `magick` are installed (`503` if not) |
+| GET | `/health` | Checks `ffmpeg`, `magick` and PocketBase (`503` if any is missing) |
+| GET | `/api` | Lists the endpoints (no key needed) |
+| GET | `/api/openapi.json` | OpenAPI 3.1 spec (no key needed) |
+| GET | `/docs` | Swagger UI for the spec (no key needed) |
 | POST | `/api/guides` | Upload a video and start a guide (see below) |
-| GET | `/api/guides` | List guides, newest first |
+| GET | `/api/guides` | Your guides, newest first |
 | GET | `/api/guides/:id` | A guide's status and links |
 | GET | `/api/guides/:id/pdf` | Download the PDF (`?download=false` to view it in the browser) |
+| GET | `/api/guides/:id/zip` | Download the PDF, screenshots and transcript as a zip (`409` until the guide is finished) |
+| GET | `/api/guides/:id/transcript` | Download the transcript: `?format=txt` (default), `srt`, `vtt`, or `json` (timed segments). `404` if there is none |
+| GET | `/api/guides/:id/video` | Download the uploaded video |
 | GET | `/api/guides/:id/frames` | List the screenshots with their timestamps |
-| GET | `/api/guides/:id/frames/:index` | One screenshot as a PNG (numbered from 1) |
+| GET | `/api/guides/:id/frames/:index` | One screenshot as a PNG (numbered from 1; `?thumb=true` for a thumbnail) |
 | DELETE | `/api/guides/:id` | Delete a guide and all its files |
 
 ### `POST /api/guides`
@@ -322,17 +346,26 @@ Example response:
 
 ```json
 {
-  "id": "ec49f8a8-90be-427e-9762-ef605f28b738",
+  "id": "k3x9q2m7v1p8w4z",
   "status": "completed",
   "videoName": "My Recording",
   "intervalSeconds": 2,
   "frameCount": 4,
-  "pdfFile": "My Recording.pdf",
   "error": null,
+  "transcript": {
+    "status": "completed",
+    "error": null,
+    "text": "First, open the settings page. Next, click Export."
+  },
+  "createdAt": "2026-12-16 10:00:00.000Z",
+  "updatedAt": "2026-12-16 10:00:05.000Z",
   "links": {
-    "self": "/api/guides/ec49f8a8-90be-427e-9762-ef605f28b738",
-    "frames": "/api/guides/ec49f8a8-90be-427e-9762-ef605f28b738/frames",
-    "pdf": "/api/guides/ec49f8a8-90be-427e-9762-ef605f28b738/pdf"
+    "self": "/api/guides/k3x9q2m7v1p8w4z",
+    "frames": "/api/guides/k3x9q2m7v1p8w4z/frames",
+    "video": "/api/guides/k3x9q2m7v1p8w4z/video",
+    "pdf": "/api/guides/k3x9q2m7v1p8w4z/pdf",
+    "zip": "/api/guides/k3x9q2m7v1p8w4z/zip",
+    "transcript": "/api/guides/k3x9q2m7v1p8w4z/transcript"
   }
 }
 ```
@@ -343,7 +376,7 @@ Errors come back as JSON: `{ "error": "..." }`, or for invalid input
 ### Examples
 
 ```sh
-export API_KEY=v2i_...   # from: bun run api-key create <name>
+export API_KEY=v2i_...   # from the API keys page
 
 # Upload and wait for the result
 curl -H "Authorization: Bearer $API_KEY" \
@@ -357,34 +390,81 @@ curl -H "X-API-Key: $API_KEY" \
 curl -H "X-API-Key: $API_KEY" http://localhost:3000/api/guides/<id>
 curl -H "X-API-Key: $API_KEY" -OJ http://localhost:3000/api/guides/<id>/pdf
 
+# Everything as one zip, or just the subtitles
+curl -H "X-API-Key: $API_KEY" -OJ http://localhost:3000/api/guides/<id>/zip
+curl -H "X-API-Key: $API_KEY" -OJ "http://localhost:3000/api/guides/<id>/transcript?format=srt"
+
 # Clean up
 curl -H "X-API-Key: $API_KEY" -X DELETE http://localhost:3000/api/guides/<id>
 ```
+
+See [getting-started.md](getting-started.md) for a full walkthrough.
+
+## Web UI
+
+| Path | Page |
+| --- | --- |
+| `/login` | Sign in |
+| `/` | Upload a recording; list your guides |
+| `/guides/:id` | A guide: status, errors, the transcript, a screenshot gallery captioned with what was said, downloads (zip, PDF, transcript, video), delete. Refreshes itself while processing |
+| `/keys` | Create and revoke API keys. A new key is shown once |
+| `/logout` | Sign out (a `POST`, from the button in the header) |
 
 ## Project layout
 
 ```
 src/
-  index.ts           Hono app: /, /health, error handling, mounts the routes
-  middleware.ts      API key check and request logging
-  routes/guides.ts   /api/guides endpoints and input validation (zod)
-  lib/db.ts          SQLite (bun:sqlite): api_keys and requests tables
-  lib/jobs.ts        Job store: folders, job.json, the processing steps
-  lib/media.ts       Runs ffmpeg and magick; checks they are installed
+  index.ts             Hono app: startup, /health, /api, OpenAPI spec and /docs, error handling, mounts the routes
+  middleware.ts        API key and session checks, request logging
+  routes/guides.ts     /api/guides endpoints, input validation and OpenAPI schemas (@hono/zod-openapi)
+  routes/web.tsx       Web UI routes: sign in, guides, files, API keys
+  views/layout.tsx     Page layout, styles, shared components
+  views/pages.tsx      Pages (hono/jsx)
+  lib/pb.ts            PocketBase client, signed in as a superuser
+  lib/schema.ts        Creates the PocketBase collections on startup
+  lib/guides.ts        Guide records and the processing steps
+  lib/apiKeys.ts       API key creation, verification and revocation
+  lib/session.ts       Web sign-in: PocketBase auth token in a cookie
+  lib/files.ts         Streams protected PocketBase files to their owner
+  lib/requestLog.ts    Writes the request log
+  lib/media.ts         Runs ffmpeg, ffprobe and magick; turns their failures into readable errors
+  lib/transcribe.ts    Transcription with whisper.cpp; groups speech by screenshot
+  lib/zip.ts           Streams a guide's files into a zip download
+pocketbase/
+  Dockerfile           PocketBase image from the official release (PB_VERSION)
+  entrypoint.sh        Creates the superuser from env vars, then starts PocketBase
 scripts/
-  api-key.ts         CLI to create, list and revoke API keys
-video-2-image.sh     The original shell script
-Dockerfile           Production image (Bun + ffmpeg + ImageMagick)
-.dockerignore        Keeps node_modules, data and local files out of the image
+  api-key.ts           CLI to create, list and revoke API keys
+  migrate-from-sqlite.ts  One-off import from the SQLite version
+docker-compose.yml     The two services: pocketbase and app
+Dockerfile             App image (Bun + ffmpeg + ImageMagick + whisper.cpp)
+.dockerignore          Keeps local data, models, docs and secrets out of the build context
+.env.example           Environment variables to copy into .env
+tsconfig.json          TypeScript settings
+getting-started.md     API walkthrough for users
+coolify-deployment.md  Deploying to Coolify
+AGENTS.md              Notes for coding agents
 ```
+
+Git-ignored, local only: `.env` (secrets), `models/` (the whisper model from
+`bun run whisper-model`), `data/` (data from the SQLite version, see
+[Migrating](#migrating-from-the-sqlite-version)), `testing-content/` (sample
+recordings) and `node_modules/`.
 
 ## Limits
 
 - Bun rejects request bodies over 128 MB by default, so larger recordings
-  can't be uploaded yet.
-- Jobs run as soon as they are uploaded, with no queue or limit on how many
+  can't be uploaded yet. PocketBase's own limit is 2 GB per video.
+- Guides run as soon as they are uploaded, with no queue or limit on how many
   run at once.
 - A guide can't be deleted while it is still processing (`409`).
-- API keys have no scopes or expiry; every key can do everything.
-- The Hono CLI (`hono request`, `hono batch`) can't run this app: it runs apps
-  under Node, which has no `bun:sqlite`.
+- Transcription runs on the CPU. With `base.en` on 2 cores, a 20-second
+  recording took about 3 seconds end to end; bigger models are slower. Guides made
+  before transcription was added aren't transcribed retroactively.
+- Zips use the classic format without ZIP64, so a guide's files must total
+  less than 4 GB.
+- Run one instance of the app per PocketBase: on startup it marks every
+  unfinished guide as failed.
+- API keys have no scopes or expiry; a key can do everything its owner can.
+- The Hono CLI (`hono request`) runs apps under Node, and this app needs Bun
+  (`Bun.spawn`, `Bun.file`) and a running PocketBase.

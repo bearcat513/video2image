@@ -1,12 +1,24 @@
 {
   "name": "video-2-image",
   "scripts": {
-    "dev": "bun run --hot src/index.ts",
+    "dev": "docker compose up -d --wait pocketbase && bun run --hot src/index.ts",
+    "dev:app": "bun run --hot src/index.ts",
     "start": "bun run src/index.ts",
-    "api-key": "bun run scripts/api-key.ts"
+    "up": "docker compose up -d --build --wait",
+    "down": "docker compose down",
+    "logs": "docker compose logs -f",
+    "pocketbase": "docker compose up -d --wait pocketbase",
+    "api-key": "bun run scripts/api-key.ts",
+    "api-key:docker": "docker compose exec app bun run scripts/api-key.ts",
+    "migrate-sqlite": "bun run scripts/migrate-from-sqlite.ts",
+    "whisper-model": "test -f models/ggml-base.en.bin || (mkdir -p models && curl -fL --progress-bar -o models/ggml-base.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin)"
   },
   "dependencies": {
+    "@hono/swagger-ui": "^0.6.3",
+    "@hono/zod-openapi": "^1.6.4",
+    "fflate": "^0.8.4",
     "hono": "^5.0.0",
+    "pocketbase": "^0.29.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

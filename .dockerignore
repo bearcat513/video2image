@@ -9,3 +9,10 @@ data
 video-2-image.sh
 Dockerfile
 .dockerignore
+pocketbase
+docker-compose.yml
+models
+.DS_Store
+testing-content
+pb_data
+*.log

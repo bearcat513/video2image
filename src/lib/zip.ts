@@ -1,0 +1,100 @@
+// Builds a guide's zip on the fly: files are streamed from PocketBase into the
+// zip as the client downloads it, so nothing is held in memory or on disk.
+// Entries are stored, not compressed: PNG and PDF are compressed already.
+
+import { Zip, ZipPassThrough } from 'fflate'
+import { openGuideFile } from './files'
+import { type Guide, transcriptFile } from './guides'
+
+interface Entry {
+  name: string
+  open: () => Promise<ReadableStream<Uint8Array>>
+}
+
+/** What goes in a guide's zip: the PDF, every screenshot and the transcript (not the video). */
+export function guideZipEntries(guide: Guide): Entry[] {
+  const folder = zipSafe(guide.videoName)
+  const file = (name: string, stored: string): Entry => ({
+    name: `${folder}/${name}`,
+    open: () => openGuideFile(guide, stored),
+  })
+  const entries: Entry[] = []
+  if (guide.pdf) entries.push(file(`${folder}.pdf`, guide.pdf))
+  const width = Math.max(3, String(guide.frames.length).length)
+  guide.frames.forEach((stored, i) => {
+    entries.push(file(`screenshots/screenshot-${String(i + 1).padStart(width, '0')}.png`, stored))
+  })
+  for (const ext of ['txt', 'srt', 'vtt'] as const) {
+    const stored = transcriptFile(guide, ext)
+    if (stored) entries.push(file(`transcript.${ext}`, stored))
+  }
+  return entries
+}
+
+function zipSafe(name: string): string {
+  return name.replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'guide'
+}
+
+/** Stream a zip of `entries`. Each file is fetched only when the client is ready for it. */
+export function zipStream(entries: Entry[], mtime = new Date()): ReadableStream<Uint8Array> {
+  const zip = new Zip()
+  let index = 0
+  let current: { entry: ZipPassThrough; reader: ReadableStreamDefaultReader<Uint8Array> } | null = null
+  let produced = false
+  let finished = false
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      zip.ondata = (err, chunk, final) => {
+        if (err) return controller.error(err)
+        if (chunk.length) controller.enqueue(chunk)
+        produced = true
+        if (final) {
+          finished = true
+          controller.close()
+        }
+      }
+    },
+    // Advance until something was written: the stream only calls pull() again once a chunk is read
+    async pull() {
+      produced = false
+      while (!produced && !finished) {
+        if (!current) {
+          const next = entries[index++]
+          if (!next) {
+            zip.end()
+            continue
+          }
+          const entry = new ZipPassThrough(next.name)
+          entry.mtime = mtime
+          zip.add(entry)
+          current = { entry, reader: (await next.open()).getReader() }
+        }
+        const { done, value } = await current.reader.read()
+        if (done) {
+          current.entry.push(new Uint8Array(0), true)
+          current = null
+        } else {
+          current.entry.push(value)
+        }
+      }
+    },
+    async cancel() {
+      await current?.reader.cancel()
+      zip.terminate()
+    },
+  })
+}
+
+/** The zip download response for a completed guide. */
+export function guideZipResponse(guide: Guide): Response {
+  const name = `${zipSafe(guide.videoName)}.zip`
+  const asciiName = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
+  return new Response(zipStream(guideZipEntries(guide), new Date(guide.updated.replace(' ', 'T'))), {
+    headers: {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      'Cache-Control': 'private, no-store',
+    },
+  })
+}

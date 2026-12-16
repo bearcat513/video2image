@@ -1,0 +1,41 @@
+# Two services:
+#   pocketbase  database, user accounts and file storage (dashboard at :8090/_/)
+#   app         the Hono web UI and REST API (http://localhost:3000)
+#
+# Put PB_SUPERUSER_EMAIL and PB_SUPERUSER_PASSWORD in .env (see .env.example),
+# then: docker compose up -d --build
+
+services:
+  pocketbase:
+    build: ./pocketbase
+    restart: unless-stopped
+    environment:
+      PB_SUPERUSER_EMAIL: ${PB_SUPERUSER_EMAIL:?Set PB_SUPERUSER_EMAIL in .env}
+      PB_SUPERUSER_PASSWORD: ${PB_SUPERUSER_PASSWORD:?Set PB_SUPERUSER_PASSWORD in .env}
+    volumes:
+      - pb_data:/pb/pb_data
+    ports:
+      - "${PB_PORT:-8090}:8090"
+
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      POCKETBASE_URL: http://pocketbase:8090
+      PB_SUPERUSER_EMAIL: ${PB_SUPERUSER_EMAIL}
+      PB_SUPERUSER_PASSWORD: ${PB_SUPERUSER_PASSWORD}
+      APP_URL: ${APP_URL:-}
+      # ImageMagick memory caps for building PDFs (defaults 256MiB / 512MiB)
+      MAGICK_MEMORY_LIMIT: ${MAGICK_MEMORY_LIMIT:-}
+      MAGICK_MAP_LIMIT: ${MAGICK_MAP_LIMIT:-}
+      # Transcription (whisper.cpp): CPU threads (default all) and spoken language (default en)
+      WHISPER_THREADS: ${WHISPER_THREADS:-}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-}
+    depends_on:
+      pocketbase:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-3000}:3000"
+
+volumes:
+  pb_data:
