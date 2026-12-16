@@ -24,8 +24,8 @@ The key starts with `v2i_` and is shown only once, so save it. Then set up
 your shell:
 
 ```sh
-export BASE_URL=http://localhost:3000
-export API_KEY=v2i_...
+export V2I_BASE_URL=http://localhost:3000
+export V2I_KEY=v2i_...
 ```
 
 Send the key with every request, in either header:
@@ -41,7 +41,7 @@ X-API-Key: v2i_...
 are installed on the server:
 
 ```sh
-curl $BASE_URL/health
+curl $V2I_BASE_URL/health
 # {"ok":true,"missing":[]}
 ```
 
@@ -57,10 +57,10 @@ The quickest way is `?wait=true`, which holds the request open until the
 guide is finished:
 
 ```sh
-curl -H "Authorization: Bearer $API_KEY" \
+curl -H "Authorization: Bearer $V2I_KEY" \
   -F video=@recording.mov \
   -F interval=5 \
-  "$BASE_URL/api/guides?wait=true"
+  "$V2I_BASE_URL/api/guides?wait=true"
 ```
 
 ```json
@@ -92,12 +92,12 @@ guide in `queued` status, and processing carries on in the background. Poll
 the guide until its `status` is `completed` or `failed`:
 
 ```sh
-ID=$(curl -s -H "Authorization: Bearer $API_KEY" \
-  -F video=@recording.mov "$BASE_URL/api/guides" | jq -r .id)
+ID=$(curl -s -H "Authorization: Bearer $V2I_KEY" \
+  -F video=@recording.mov "$V2I_BASE_URL/api/guides" | jq -r .id)
 
 while true; do
-  STATUS=$(curl -s -H "Authorization: Bearer $API_KEY" \
-    "$BASE_URL/api/guides/$ID" | jq -r .status)
+  STATUS=$(curl -s -H "Authorization: Bearer $V2I_KEY" \
+    "$V2I_BASE_URL/api/guides/$ID" | jq -r .status)
   echo "$STATUS"
   [ "$STATUS" = completed ] || [ "$STATUS" = failed ] && break
   sleep 2
@@ -111,7 +111,7 @@ A guide moves through `queued` → `processing` → `completed` or `failed`.
 Once the guide is `completed`, download the PDF from `links.pdf`:
 
 ```sh
-curl -H "Authorization: Bearer $API_KEY" -OJ "$BASE_URL/api/guides/$ID/pdf"
+curl -H "Authorization: Bearer $V2I_KEY" -OJ "$V2I_BASE_URL/api/guides/$ID/pdf"
 ```
 
 `-OJ` saves it under the name the server sends (`<video name>.pdf`). Add
@@ -124,7 +124,7 @@ returns `409`.
 List the screenshots, each with its position in the video:
 
 ```sh
-curl -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/guides/$ID/frames"
+curl -H "Authorization: Bearer $V2I_KEY" "$V2I_BASE_URL/api/guides/$ID/frames"
 ```
 
 ```json
@@ -141,7 +141,7 @@ curl -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/guides/$ID/frames"
 Download one as a PNG (numbered from 1):
 
 ```sh
-curl -H "Authorization: Bearer $API_KEY" -o step-1.png "$BASE_URL/api/guides/$ID/frames/1"
+curl -H "Authorization: Bearer $V2I_KEY" -o step-1.png "$V2I_BASE_URL/api/guides/$ID/frames/1"
 ```
 
 ## 6. Clean up
@@ -150,8 +150,8 @@ List all guides, newest first, and delete the ones you no longer need. Deleting
 removes the video, screenshots and PDF from the server:
 
 ```sh
-curl -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/guides"
-curl -H "Authorization: Bearer $API_KEY" -X DELETE "$BASE_URL/api/guides/$ID"
+curl -H "Authorization: Bearer $V2I_KEY" "$V2I_BASE_URL/api/guides"
+curl -H "Authorization: Bearer $V2I_KEY" -X DELETE "$V2I_BASE_URL/api/guides/$ID"
 ```
 
 A guide that is still `queued` or `processing` can't be deleted (`409`).
@@ -162,8 +162,8 @@ The same flow in TypeScript, using `fetch` (works in Bun, Node 18+ and
 browsers):
 
 ```ts
-const BASE_URL = 'http://localhost:3000'
-const headers = { Authorization: `Bearer ${process.env.API_KEY}` }
+const V2I_BASE_URL = 'http://localhost:3000'
+const headers = { Authorization: `Bearer ${process.env.V2I_KEY}` }
 
 async function videoToPdf(video: File | Blob, interval = 2): Promise<Blob> {
   const form = new FormData()
@@ -171,19 +171,19 @@ async function videoToPdf(video: File | Blob, interval = 2): Promise<Blob> {
   form.append('interval', String(interval))
 
   // Upload in the background
-  const res = await fetch(`${BASE_URL}/api/guides`, { method: 'POST', headers, body: form })
+  const res = await fetch(`${V2I_BASE_URL}/api/guides`, { method: 'POST', headers, body: form })
   if (!res.ok) throw new Error((await res.json()).error)
   let guide = await res.json()
 
   // Poll until finished
   while (guide.status === 'queued' || guide.status === 'processing') {
     await new Promise((r) => setTimeout(r, 2000))
-    guide = await (await fetch(`${BASE_URL}${guide.links.self}`, { headers })).json()
+    guide = await (await fetch(`${V2I_BASE_URL}${guide.links.self}`, { headers })).json()
   }
   if (guide.status === 'failed') throw new Error(guide.error.message)
 
   // Download the PDF
-  const pdf = await fetch(`${BASE_URL}${guide.links.pdf}`, { headers })
+  const pdf = await fetch(`${V2I_BASE_URL}${guide.links.pdf}`, { headers })
   return pdf.blob()
 }
 

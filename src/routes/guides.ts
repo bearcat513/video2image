@@ -100,10 +100,12 @@ app.get(
       throw new HTTPException(409, { message: `Guide is ${job.status}; PDF not available` })
     }
     const disposition = query.download ? 'attachment' : 'inline'
+    // `filename` is an ASCII fallback for clients that ignore `filename*` (e.g. `curl -OJ`)
+    const asciiName = job.pdfFile.replace(/[^\x20-\x7e]|["\\]/g, '_')
     return new Response(Bun.file(pdfPath(job)), {
       headers: {
         'Content-Type': 'application/pdf',
-        'Content-Disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(job.pdfFile)}`,
+        'Content-Disposition': `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(job.pdfFile)}`,
       },
     })
   })
