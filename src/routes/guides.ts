@@ -4,6 +4,7 @@ import { HTTPException } from 'hono/http-exception'
 import { ClientResponseError } from 'pocketbase'
 import { serveGuideFile } from '../lib/files'
 import { createGuide, deleteGuide, getGuide, type Guide, isRunning, listGuides, processGuide, transcriptFile } from '../lib/guides'
+import { MAX_UPLOAD_MB } from '../lib/limits'
 import { segmentsByFrame } from '../lib/transcribe'
 import { guideZipResponse } from '../lib/zip'
 import { missingDependencies } from '../lib/media'
@@ -38,7 +39,7 @@ export const transcriptFormat = z.enum(['txt', 'srt', 'vtt', 'json']).default('t
 export const uploadSchema = z.object({
   video: z
     .instanceof(File, { message: 'video must be a file upload' })
-    .openapi({ type: 'string', format: 'binary', description: 'The screen recording (any format ffmpeg reads)' }),
+    .openapi({ type: 'string', format: 'binary', description: `The screen recording (any format ffmpeg reads), up to ${MAX_UPLOAD_MB} MB` }),
   interval: z.coerce
     .number()
     .positive()
@@ -249,7 +250,7 @@ app.openapi(
       201: json(GuideSchema, 'Finished guide (with `?wait=true`)'),
       202: json(GuideSchema, 'Guide accepted and processing'),
       ...common,
-      413: error('The video is too large for storage'),
+      413: error(`The video is larger than ${MAX_UPLOAD_MB} MB, or too large for storage`),
       422: json(GuideSchema, 'Processing failed (with `?wait=true`)'),
       502: error('File storage rejected the upload'),
       503: error('ffmpeg or ImageMagick is missing on the server, or PocketBase is unreachable'),

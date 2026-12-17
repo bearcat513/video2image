@@ -250,7 +250,7 @@ returns `400` with the details:
 | `401` | Missing, invalid or revoked API key | Check the header and the key |
 | `404` | No guide (or screenshot) with that id, it belongs to another user, or the guide has no transcript | Check the id; the guide may have been deleted. For transcripts, check `transcript.status` |
 | `409` | PDF or zip requested before the guide finished, or deleting a guide that is still processing | Wait for `completed` or `failed` |
-| `413` / dropped connection | The upload is over the 128 MB limit | Use a shorter recording, or compress it |
+| `413` / dropped connection | The upload is over the 512 MB limit | Use a shorter recording, or compress it |
 | `422` | Processing failed (with `?wait=true`) | Read `error.message` and `error.details`; usually not a valid video |
 | `502` | The server's file storage rejected the upload | Not a problem with your video; contact whoever runs the server |
 | `503` | `ffmpeg` or ImageMagick is missing on the server, or it can't reach its database | Check `/health`; contact whoever runs the server |
@@ -264,7 +264,7 @@ when the server restarted is also marked `failed`; upload it again.
 - **Choosing an interval.** `2` seconds suits fast click-through demos. For
   slower walkthroughs, `5` to `10` keeps the PDF shorter. Each screenshot is a
   full PDF page.
-- **Keep uploads small.** Uploads are limited to 128 MB. To shrink a recording
+- **Keep uploads small.** Uploads are limited to 512 MB. To shrink a recording
   first: `ffmpeg -i in.mov -vcodec libx264 -crf 28 out.mp4`.
 - **Use HTTPS** in production, since the key is sent with every request.
 - **One key per client**, so you can revoke one (on the **API keys** page)

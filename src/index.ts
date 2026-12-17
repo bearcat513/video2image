@@ -4,6 +4,7 @@ import type { Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { logger } from 'hono/logger'
 import { failInterruptedGuides } from './lib/guides'
+import { MAX_REQUEST_BYTES, MAX_UPLOAD_MB, uploadLimit } from './lib/limits'
 import { missingDependencies } from './lib/media'
 import { connectPocketBase, pb } from './lib/pb'
 import { ensureCollections } from './lib/schema'
@@ -73,7 +74,7 @@ app.get('/api', (c) =>
     openapi: '/api/openapi.json',
     endpoints: {
       'GET /health': 'Check that ffmpeg and ImageMagick are available',
-      'POST /api/guides': 'multipart/form-data: video=<file>, interval=<seconds, default 2>; ?wait=true to block',
+      'POST /api/guides': `multipart/form-data: video=<file, up to ${MAX_UPLOAD_MB} MB>, interval=<seconds, default 2>; ?wait=true to block`,
       'GET /api/guides': "List your guides",
       'GET /api/guides/:id': 'Guide status',
       'GET /api/guides/:id/pdf': 'Download the PDF (?download=false to view inline)',
@@ -113,6 +114,7 @@ app.doc31('/api/openapi.json', {
 app.get('/docs', swaggerUI({ url: '/api/openapi.json', title: 'video-2-image API' }))
 
 app.use('/api/*', requireApiKey)
+app.use('/api/guides', uploadLimit)
 app.route('/api/guides', guides)
 
 // Web UI: sign in, guides, API keys
@@ -134,4 +136,10 @@ app.onError((err, c) => {
   return c.json({ error: 'Internal Server Error' }, 500)
 })
 
-export default app
+export default {
+  fetch: app.fetch,
+  maxRequestBodySize: MAX_REQUEST_BYTES,
+  // Seconds. The connection is quiet while a big upload is copied to
+  // PocketBase; Bun's default of 10 could cut it off. 255 is the maximum.
+  idleTimeout: 255,
+}

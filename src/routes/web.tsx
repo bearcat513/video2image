@@ -8,6 +8,7 @@ import * as z from 'zod'
 import { createApiKey, listApiKeys, revokeApiKey } from '../lib/apiKeys'
 import { serveGuideFile } from '../lib/files'
 import { deleteGuide, getGuide, type Guide, isRunning, listGuides, processGuide } from '../lib/guides'
+import { formLimit, uploadLimit } from '../lib/limits'
 import { signIn, signOut } from '../lib/session'
 import { type AppEnv, requireUser } from '../middleware'
 import { GuidePage, GuidesPage, KeysPage, LoginPage } from '../views/pages'
@@ -33,7 +34,7 @@ const safeNext = (next: string | undefined) => (next?.startsWith('/') && !next.s
 
 app.get('/login', (c) => c.html(<LoginPage next={safeNext(c.req.query('next'))} />))
 
-app.post('/login', async (c) => {
+app.post('/login', formLimit, async (c) => {
   const form = await c.req.parseBody()
   const email = typeof form.email === 'string' ? form.email.trim() : ''
   const password = typeof form.password === 'string' ? form.password : ''
@@ -65,7 +66,7 @@ app.get('/', async (c) => {
   return c.html(<GuidesPage user={user} guides={await listGuides(user.id)} />)
 })
 
-app.post('/guides', async (c) => {
+app.post('/guides', uploadLimit, async (c) => {
   const user = c.get('user')!
   const parsed = uploadSchema.safeParse(await c.req.parseBody())
   let error: string

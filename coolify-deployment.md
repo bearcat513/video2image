@@ -223,8 +223,9 @@ the PocketBase dashboard or API.
 
 ## Limits to know about
 
-- **Upload size:** Bun rejects request bodies over 128 MB by default. Compress
-  long recordings first, for example
+- **Upload size:** videos can be up to 512 MB, and are held in memory while
+  they are received and stored (about 1.5 GB for a 500 MB video). A proxy in front may allow less (Cloudflare's free plan
+  stops at 100 MB). Compress long recordings first, for example
   `ffmpeg -i in.mov -vcodec libx264 -crf 28 out.mp4`.
 - **Long requests:** `?wait=true` holds the connection open while the guide
   is built. For long videos, upload without `wait` and poll
@@ -253,7 +254,7 @@ the PocketBase dashboard or API.
 | Sign-in or upload forms return `403` | The CSRF check couldn't match the request's origin, usually because a proxy rewrote headers. Set `APP_URL` to the public URL |
 | "Wrong email or password" | The account must be in PocketBase's `users` collection (not a superuser). Check it in the dashboard |
 | `401 Missing API key` / `Invalid or revoked API key` | Send `Authorization: Bearer <key>` or `X-API-Key: <key>`. Check the key's status on the **API keys** page |
-| Upload fails with `413` or the connection drops | The file is over 128 MB, or the request timed out. Compress the video, or upload without `?wait=true` |
+| Upload fails with `413` or the connection drops | The file is over 512 MB, a proxy in front has a lower limit, or the request timed out. Compress the video, or upload without `?wait=true` |
 | Guide fails with `ran out of memory … (exit code 137)` | The container hit its memory limit. Lower `MAGICK_MEMORY_LIMIT` / `MAGICK_MAP_LIMIT` (defaults `256MiB` / `512MiB`), raise the container's memory limit, or use a larger screenshot interval |
 | Transcript says `failed` or `/health` shows `"transcription": {"available": false}` | Read the `problem` / transcript error. The image wasn't built from this `Dockerfile`, or `WHISPER_MODEL` points at a missing file. Guides still complete without a transcript |
 | First build is slow | Compiling whisper.cpp takes a minute or two, and the speech model is a 142 MB download. Later builds reuse the cached layers |

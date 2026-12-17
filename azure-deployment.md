@@ -85,7 +85,9 @@ measurement is about 3 seconds end to end for a 20-second recording on 2 cores
 with the `base.en` model, so 5–10 minute recordings finish in a minute or two.
 ImageMagick is capped at 256 MiB / 512 MiB by default and the speech model
 needs a few hundred MB, so two guides at once fit comfortably in 8 GiB; with
-4 GiB a large PDF plus transcription can run out of memory.
+4 GiB a large PDF plus transcription can run out of memory. Uploads are also held
+in memory while they are received and stored: allow about 1.5 GB for each 500 MB
+video being uploaded at the same time.
 
 | Size | vCPUs / RAM | Pick it when |
 | --- | --- | --- |
@@ -100,7 +102,7 @@ Resizing later is one command and a reboot, and the data stays on the disk:
 az vm resize -g $RG -n video-2-image --size Standard_D4s_v5
 ```
 
-**Disk space.** Each guide keeps the original video (up to 128 MB), the
+**Disk space.** Each guide keeps the original video (up to 512 MB), the
 screenshots, a PDF and a transcript. At about 20 guides a day, plan for a few
 hundred MB to 1 GB a day depending on recording length and screenshot
 interval: roughly 10–30 GB a month if nothing is deleted. Start with 128–256 GB,
@@ -550,7 +552,7 @@ See [getting-started.md](getting-started.md) for the full API walkthrough.
 | Sign-in or upload forms return `403` | Set `APP_URL` to the exact public URL, including `https://` and no trailing slash |
 | Guides fail with `Server restarted before the guide finished` | The app was stopped mid-guide: scale-to-zero (Container Apps minimum replicas 0), App Service without **Always On**, or a deployment. Set the minimum to 1 and deploy when idle |
 | Long uploads with `?wait=true` return `504` or the connection drops after about 4 minutes | The platform's request timeout. Upload without `wait` and poll `GET /api/guides/:id` |
-| Upload returns `413` | The file is over Bun's 128 MB request limit. Compress the recording first |
+| Upload returns `413` | The file is over the app's 512 MB upload limit. Compress the recording first |
 | Guide fails with `ran out of memory … (exit code 137)` | Give the app more memory, or lower `MAGICK_MEMORY_LIMIT` / `MAGICK_MAP_LIMIT` |
 | PocketBase logs `database is locked` or is slow (Container Apps) | SQLite on an SMB share. Switch to an NFS share or move PocketBase to a VM |
 | Image fails to start with `exec format error` | It was built for arm64 (Apple Silicon). Rebuild with `--platform linux/amd64` |

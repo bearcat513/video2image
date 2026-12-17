@@ -1,6 +1,7 @@
 import type { FC } from 'hono/jsx'
 import type { ApiKey } from '../lib/apiKeys'
 import { type Guide, isRunning } from '../lib/guides'
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, UPLOAD_TOO_LARGE } from '../lib/limits'
 import { formatTimestamp, segmentsByFrame } from '../lib/transcribe'
 import type { User } from '../lib/session'
 import { formatDate, Layout, Notice, StatusBadge } from './layout'
@@ -43,7 +44,14 @@ export const GuidesPage: FC<{ user: User; guides: Guide[]; error?: string }> = (
       <form method="post" action="/guides" enctype="multipart/form-data" class="row">
         <label>
           Video
-          <input type="file" name="video" accept="video/*" required />
+          <input
+            type="file"
+            name="video"
+            accept="video/*"
+            required
+            // Say so before the upload starts; the server checks again
+            onchange={`this.setCustomValidity(this.files[0]?.size > ${MAX_UPLOAD_BYTES} ? ${JSON.stringify(UPLOAD_TOO_LARGE)} : ''); this.reportValidity()`}
+          />
         </label>
         <label>
           Seconds between screenshots
@@ -53,6 +61,7 @@ export const GuidesPage: FC<{ user: User; guides: Guide[]; error?: string }> = (
       </form>
       <p class="muted" style="margin:12px 0 0">
         A screenshot is taken every few seconds and the screenshots are combined into one PDF.
+        Videos can be up to {MAX_UPLOAD_MB} MB.
       </p>
     </section>
 

@@ -330,7 +330,7 @@ Send `multipart/form-data` with:
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `video` | yes | The screen recording |
+| `video` | yes | The screen recording, up to 512 MB |
 | `interval` | no | Seconds between screenshots, default `2` (max `3600`) |
 
 Query parameter `wait=true` waits for the guide to finish.
@@ -342,7 +342,7 @@ Query parameter `wait=true` waits for the guide to finish.
 | `422` | Processing failed (with `?wait=true`); see `error` |
 | `400` | Missing or invalid fields |
 | `401` | Missing, invalid or revoked API key |
-| `413` | The video is too large for storage |
+| `413` | The video is larger than 512 MB, or too large for storage |
 | `502` | File storage rejected the upload (for example S3 denied the write). The app logs PocketBase's answer, and PocketBase's own logs have the storage error |
 | `503` | `ffmpeg` or `magick` is not installed, or PocketBase is unreachable |
 
@@ -431,6 +431,7 @@ src/
   lib/session.ts       Web sign-in: PocketBase auth token in a cookie
   lib/files.ts         Streams protected PocketBase files to their owner
   lib/requestLog.ts    Writes the request log
+  lib/limits.ts        Request size limits (MAX_UPLOAD_MB)
   lib/media.ts         Runs ffmpeg, ffprobe and magick; turns their failures into readable errors
   lib/transcribe.ts    Transcription with whisper.cpp; groups speech by screenshot
   lib/zip.ts           Streams a guide's files into a zip download
@@ -458,8 +459,9 @@ recordings) and `node_modules/`.
 
 ## Limits
 
-- Bun rejects request bodies over 128 MB by default, so larger recordings
-  can't be uploaded yet. PocketBase's own limit is 2 GB per video.
+- Videos can be up to 512 MB (`MAX_UPLOAD_MB` in `src/lib/limits.ts`).
+  Uploads are held in memory while they are received and stored: a 500 MB video
+  peaked at about 1.5 GB. Give the app more memory before raising the limit. PocketBase's own limit is 2 GB per video.
 - Guides run as soon as they are uploaded, with no queue or limit on how many
   run at once.
 - A guide can't be deleted while it is still processing (`409`).
