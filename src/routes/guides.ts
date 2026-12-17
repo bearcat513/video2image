@@ -1,6 +1,7 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi'
 import type { Hook } from '@hono/zod-openapi'
 import { HTTPException } from 'hono/http-exception'
+import { ClientResponseError } from 'pocketbase'
 import { serveGuideFile } from '../lib/files'
 import { createGuide, deleteGuide, getGuide, type Guide, isRunning, listGuides, processGuide, transcriptFile } from '../lib/guides'
 import { segmentsByFrame } from '../lib/transcribe'
@@ -196,7 +197,37 @@ export async function startGuide(userId: string, video: File, interval: number):
     })
   }
   if (video.size === 0) throw new HTTPException(400, { message: 'video is empty' })
-  return createGuide(userId, video, interval)
+  try {
+    return await createGuide(userId, video, interval)
+  } catch (err) {
+    if (!(err instanceof ClientResponseError)) throw err
+    // The full error (PocketBase's own log has the storage backend's reason)
+    console.error('Saving the upload failed:', err.status, err.url, JSON.stringify(err.response))
+    throw uploadFailure(err)
+  }
+}
+
+/** Turn PocketBase's answer to storing an upload into a status and a message for the user. */
+function uploadFailure(err: ClientResponseError): HTTPException {
+  if (err.status === 0) {
+    return new HTTPException(503, { message: "Saving the upload failed: the server couldn't reach its database (PocketBase). Try again later." })
+  }
+  if (err.status === 413) {
+    return new HTTPException(413, { message: 'Saving the upload failed: the video is too large for storage.' })
+  }
+  // Per-field validation errors, e.g. { video: { message: 'file too large' } }: a problem with the upload
+  const fields = Object.entries((err.response?.data ?? {}) as Record<string, { message?: string }>)
+    .map(([field, e]) => `${field}: ${e?.message ?? 'invalid'}`)
+  if (fields.length > 0) {
+    return new HTTPException(400, { message: `Saving the upload failed: storage rejected it (${fields.join('; ')}).` })
+  }
+  // Otherwise the file storage itself failed (e.g. S3 denied the write): a server problem
+  return new HTTPException(502, {
+    message:
+      'Saving the upload failed: the file storage rejected it. ' +
+      "This is a problem with the server's storage, not your video; whoever runs the server should check " +
+      "PocketBase's file storage settings and logs.",
+  })
 }
 
 // ── Routes ─────────────────────────────────────────────────────────────────
@@ -218,8 +249,10 @@ app.openapi(
       201: json(GuideSchema, 'Finished guide (with `?wait=true`)'),
       202: json(GuideSchema, 'Guide accepted and processing'),
       ...common,
+      413: error('The video is too large for storage'),
       422: json(GuideSchema, 'Processing failed (with `?wait=true`)'),
-      503: error('ffmpeg or ImageMagick is missing on the server'),
+      502: error('File storage rejected the upload'),
+      503: error('ffmpeg or ImageMagick is missing on the server, or PocketBase is unreachable'),
     },
   }),
   async (c) => {

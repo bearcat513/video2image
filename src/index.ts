@@ -9,6 +9,7 @@ import { connectPocketBase, pb } from './lib/pb'
 import { ensureCollections } from './lib/schema'
 import { transcriptionUnavailable } from './lib/transcribe'
 import { type AppEnv, requireApiKey, trackRequests } from './middleware'
+import favicon from './routes/favicon'
 import guides, { validationHook } from './routes/guides'
 import web from './routes/web'
 import { htmlError } from './views/layout'
@@ -18,6 +19,9 @@ await ensureCollections()
 await failInterruptedGuides()
 
 const app = new OpenAPIHono<AppEnv>({ defaultHook: validationHook })
+
+// Registered before the loggers, so icon requests don't fill the request log
+app.route('/', favicon)
 
 app.use(logger())
 app.use(trackRequests)

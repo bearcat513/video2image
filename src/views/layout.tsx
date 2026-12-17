@@ -109,6 +109,8 @@ export const Layout: FC<{
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       {refresh ? <meta http-equiv="refresh" content={String(refresh)} /> : null}
       <title>{title} · video-2-image</title>
+      <link rel="icon" href="/favicon.ico" sizes="32x32" />
+      <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
       <style dangerouslySetInnerHTML={{ __html: css }} />
     </head>
     <body>

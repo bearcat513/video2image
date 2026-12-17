@@ -252,7 +252,8 @@ returns `400` with the details:
 | `409` | PDF or zip requested before the guide finished, or deleting a guide that is still processing | Wait for `completed` or `failed` |
 | `413` / dropped connection | The upload is over the 128 MB limit | Use a shorter recording, or compress it |
 | `422` | Processing failed (with `?wait=true`) | Read `error.message` and `error.details`; usually not a valid video |
-| `503` | `ffmpeg` or ImageMagick is missing on the server | Check `/health`; contact whoever runs the server |
+| `502` | The server's file storage rejected the upload | Not a problem with your video; contact whoever runs the server |
+| `503` | `ffmpeg` or ImageMagick is missing on the server, or it can't reach its database | Check `/health`; contact whoever runs the server |
 
 When a guide's `status` is `failed`, `error.message` says what went wrong and
 `error.details` carries the tool's own output. A guide that was processing

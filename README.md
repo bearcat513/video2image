@@ -152,7 +152,9 @@ remove `pocketbase`'s `ports` entry, or bind it to `127.0.0.1:8090:8090`.
 The app's `Dockerfile` stores nothing on disk, so the app needs no volume.
 PocketBase holds all the data. [coolify-deployment.md](coolify-deployment.md)
 covers deploying to [Coolify](https://coolify.io), with Compose or as two
-separate resources.
+separate resources. [azure-deployment.md](azure-deployment.md) compares the
+options on Azure (a VM with Docker Compose, Container Apps, App Service) and
+walks through the first two.
 
 To run the app image on its own, pointed at an existing PocketBase:
 
@@ -340,7 +342,9 @@ Query parameter `wait=true` waits for the guide to finish.
 | `422` | Processing failed (with `?wait=true`); see `error` |
 | `400` | Missing or invalid fields |
 | `401` | Missing, invalid or revoked API key |
-| `503` | `ffmpeg` or `magick` is not installed |
+| `413` | The video is too large for storage |
+| `502` | File storage rejected the upload (for example S3 denied the write). The app logs PocketBase's answer, and PocketBase's own logs have the storage error |
+| `503` | `ffmpeg` or `magick` is not installed, or PocketBase is unreachable |
 
 Example response:
 
@@ -443,6 +447,7 @@ Dockerfile             App image (Bun + ffmpeg + ImageMagick + whisper.cpp)
 tsconfig.json          TypeScript settings
 getting-started.md     API walkthrough for users
 coolify-deployment.md  Deploying to Coolify
+azure-deployment.md    Deploying to Azure
 AGENTS.md              Notes for coding agents
 ```
 
