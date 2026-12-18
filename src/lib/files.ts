@@ -53,6 +53,8 @@ export async function serveGuideFile(guide: Guide, filename: string, opts: Serve
     if (value) headers.set(name, value)
   }
   headers.set('Cache-Control', 'private, max-age=3600')
+  // Never guess a type from the content: related files are uploaded by users
+  headers.set('X-Content-Type-Options', 'nosniff')
   if (opts.disposition) {
     const name = opts.downloadName ?? filename
     // `filename` is an ASCII fallback for clients that ignore `filename*` (e.g. `curl -OJ`)

@@ -60,6 +60,10 @@ export interface Guide extends RecordModel {
   callbackUrl: string
   webhookStatus: 'pending' | 'delivered' | 'failed' | ''
   webhookError: string
+  // Added by the owner once the guide is completed
+  description: string
+  tags: string[] | null // null for guides that never had tags
+  relatedFiles: string[] // stored file names
   created: string
   updated: string
 }
@@ -82,13 +86,16 @@ export interface GuidePage {
   totalPages: number
 }
 
-/** A page of a user's guides, newest first, optionally only those whose name contains `search`. */
+/** A page of a user's guides, newest first, optionally only those whose name, description or tags contain `search`. */
 export async function listGuides(
   userId: string,
   { page = 1, perPage = 50, search = '' }: { page?: number; perPage?: number; search?: string } = {}
 ): Promise<GuidePage> {
   const filter = search.trim()
-    ? pb.filter('user = {:userId} && videoName ~ {:search}', { userId, search: search.trim() })
+    ? pb.filter('user = {:userId} && (videoName ~ {:search} || description ~ {:search} || tags ~ {:search})', {
+        userId,
+        search: search.trim(),
+      })
     : pb.filter('user = {:userId}', { userId })
   const result: ListResult<Guide> = await guides().getList(page, perPage, { filter, sort: '-created' })
   return {
@@ -176,6 +183,63 @@ export function createGuide(g: NewGuide): Promise<Guide> {
       callbackUrl: g.callbackUrl ?? '',
     })
   )
+}
+
+// ── Details added after processing ─────────────────────────────────────────
+
+export const MAX_DESCRIPTION_LENGTH = 5000
+export const MAX_TAGS = 20
+export const MAX_TAG_LENGTH = 40
+
+/** Tags as they are stored: trimmed, single-spaced, without empty ones or duplicates (ignoring case), in order. */
+export function normalizeTags(tags: string[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const raw of tags) {
+    const tag = raw.replace(/\s+/g, ' ').trim()
+    const key = tag.toLowerCase()
+    if (!tag || seen.has(key)) continue
+    seen.add(key)
+    result.push(tag)
+  }
+  return result
+}
+
+/** Save a guide's description and tags. Fields left undefined are not changed. */
+export function saveGuideDetails(guide: Guide, details: { description?: string; tags?: string[] }): Promise<Guide> {
+  const fields: Record<string, unknown> = {}
+  if (details.description !== undefined) fields.description = details.description
+  if (details.tags !== undefined) fields.tags = details.tags
+  return guides().update(guide.id, fields)
+}
+
+/**
+ * Attach files to a guide. Their size is added to the guide's storage, unless
+ * the guide predates storage tracking (backfillGuideSizes counts them then).
+ */
+export function addRelatedFiles(guide: Guide, files: File[]): Promise<Guide> {
+  const form = new FormData()
+  for (const f of files) form.append('relatedFiles+', f, f.name)
+  const bytes = files.reduce((sum, f) => sum + f.size, 0)
+  form.append('@jsonPayload', JSON.stringify(guide.sizeBytes ? { 'sizeBytes+': bytes } : {}))
+  return guides().update(guide.id, form)
+}
+
+/** Remove one of a guide's related files, by its stored name. */
+export async function removeRelatedFile(guide: Guide, stored: string): Promise<Guide> {
+  const size = guide.sizeBytes ? await storedFileSize(guide, stored) : 0
+  return guides().update(guide.id, {
+    'relatedFiles-': [stored],
+    ...(size ? { 'sizeBytes-': Math.min(size, guide.sizeBytes) } : {}),
+  })
+}
+
+/**
+ * The name to show and download a related file as. PocketBase stores
+ * "Notes.PDF" as "notes_<10 random characters>.pdf"; this drops the random part.
+ */
+export function relatedFileLabel(stored: string): string {
+  return stored.replace(/_[a-z0-9]{10}(?=\.[^.]+$|$)/i, '')
 }
 
 /** Put a failed guide back in the queue: its results are deleted, the video is kept. */
@@ -423,7 +487,13 @@ export async function backfillGuideSizes(): Promise<void> {
   console.log(`Working out the storage used by ${missing.length} older guides`)
   for (const guide of missing) {
     try {
-      const names = [guide.video, ...guide.frames, guide.pdf, ...(guide.transcript ?? [])].filter(Boolean)
+      const names = [
+        guide.video,
+        ...guide.frames,
+        guide.pdf,
+        ...(guide.transcript ?? []),
+        ...(guide.relatedFiles ?? []),
+      ].filter(Boolean)
       let total = 0
       let videoBytes = 0
       for (let i = 0; i < names.length; i += 10) {

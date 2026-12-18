@@ -4,14 +4,14 @@
 
 import { Zip, ZipPassThrough } from 'fflate'
 import { openGuideFile } from './files'
-import { type Guide, transcriptFile } from './guides'
+import { type Guide, relatedFileLabel, transcriptFile } from './guides'
 
 interface Entry {
   name: string
   open: () => Promise<ReadableStream<Uint8Array>>
 }
 
-/** What goes in a guide's zip: the PDF, every screenshot and the transcript (not the video). */
+/** What goes in a guide's zip: the PDF, every screenshot, the transcript and the related files (not the video). */
 export function guideZipEntries(guide: Guide): Entry[] {
   const folder = zipSafe(guide.videoName)
   const file = (name: string, stored: string): Entry => ({
@@ -27,6 +27,17 @@ export function guideZipEntries(guide: Guide): Entry[] {
   for (const ext of ['txt', 'srt', 'vtt'] as const) {
     const stored = transcriptFile(guide, ext)
     if (stored) entries.push(file(`transcript.${ext}`, stored))
+  }
+  // Two files can have the same name: "notes.pdf", "notes (2).pdf"
+  const used = new Set<string>()
+  for (const stored of guide.relatedFiles ?? []) {
+    const label = zipSafe(relatedFileLabel(stored))
+    const dot = label.lastIndexOf('.')
+    const [stem, ext] = dot > 0 ? [label.slice(0, dot), label.slice(dot)] : [label, '']
+    let name = label
+    for (let n = 2; used.has(name.toLowerCase()); n++) name = `${stem} (${n})${ext}`
+    used.add(name.toLowerCase())
+    entries.push(file(`files/${name}`, stored))
   }
   return entries
 }

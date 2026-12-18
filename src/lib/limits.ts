@@ -30,6 +30,20 @@ const limit = (maxSize: number, message: string) =>
  */
 export const uploadLimit = limit(MAX_UPLOAD_BYTES + MB, UPLOAD_TOO_LARGE)
 
+/** Files people attach to a finished guide (notes, documents, images...). */
+export const MAX_RELATED_FILE_MB = 100
+export const MAX_RELATED_FILE_BYTES = MAX_RELATED_FILE_MB * MB
+/** How many related files a guide may have. */
+export const MAX_RELATED_FILES = 20
+/** The most related files sent in one request, in all. */
+export const MAX_RELATED_UPLOAD_MB = 250
+
+/** For the routes that attach related files to a guide. */
+export const relatedFilesLimit = limit(
+  MAX_RELATED_UPLOAD_MB * MB + MB,
+  `Too much at once: send at most ${MAX_RELATED_UPLOAD_MB} MB of files in one upload.`
+)
+
 /** For ordinary forms that anyone can post, such as sign-in. */
 export const formLimit = limit(MB, 'The request is too large.')
 

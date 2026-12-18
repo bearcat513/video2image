@@ -7,7 +7,7 @@ import { HTTPException } from 'hono/http-exception'
 import { resolveShareLink } from '../lib/shareLinks'
 import type { AppEnv } from '../middleware'
 import { GuidePage } from '../views/pages'
-import { frameResponse, pdfResponse, transcriptFormat, transcriptResponse, zipResponse } from './shared'
+import { frameResponse, pdfResponse, relatedFileResponse, transcriptFormat, transcriptResponse, zipResponse } from './shared'
 
 const app = new Hono<AppEnv>()
 
@@ -36,6 +36,8 @@ app.get('/s/:token/zip', async (c) => zipResponse(await sharedGuide(c)))
 app.get('/s/:token/frames/:index', async (c) =>
   frameResponse(await sharedGuide(c), c.req.param('index'), c.req.query('thumb') === 'true')
 )
+
+app.get('/s/:token/files/:name', async (c) => relatedFileResponse(await sharedGuide(c), c.req.param('name')))
 
 app.get('/s/:token/transcript/:format', async (c) => {
   const guide = await sharedGuide(c)

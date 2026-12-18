@@ -2,25 +2,30 @@ import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi'
 import type { Hook } from '@hono/zod-openapi'
 import { HTTPException } from 'hono/http-exception'
 import { publicOrigin } from '../lib/clientIp'
-import { getGuide, type Guide, listGuides } from '../lib/guides'
-import { MAX_FRAMES, MAX_UPLOAD_MB, UPLOAD_RATE_LIMIT } from '../lib/limits'
+import { getGuide, type Guide, listGuides, MAX_DESCRIPTION_LENGTH, MAX_TAG_LENGTH, MAX_TAGS } from '../lib/guides'
+import { MAX_FRAMES, MAX_RELATED_FILE_MB, MAX_RELATED_FILES, MAX_RELATED_UPLOAD_MB, MAX_UPLOAD_MB, UPLOAD_RATE_LIMIT } from '../lib/limits'
 import { presentGuide } from '../lib/present'
 import { queuePosition, queuePositions, waitForGuide } from '../lib/queue'
 import { createShareLink, isActive, listShareLinks, revokeShareLink, SHARE_EXPIRY_DAYS, type ShareLink, shareUrl } from '../lib/shareLinks'
 import { segmentsByFrame } from '../lib/transcribe'
 import type { AppEnv } from '../middleware'
 import {
+  attachFiles,
+  deleteRelatedFile,
   frameIndex,
   frameResponse,
   guideEvents,
   pdfResponse,
   recordId,
+  relatedFileName,
+  relatedFileResponse,
   removeGuide,
   requireCompleted,
   retryGuide,
   startGuide,
   transcriptFormat,
   transcriptResponse,
+  updateDetails,
   videoResponse,
   zipResponse,
 } from './shared'
@@ -108,6 +113,14 @@ const ProgressSchema = z
   })
   .openapi('Progress')
 
+const RelatedFileSchema = z
+  .object({
+    id: z.string().openapi({ description: 'The stored name, used in its URL', example: 'meeting_notes_x8k2m4p9q1.pdf' }),
+    name: z.string().openapi({ example: 'meeting_notes.pdf' }),
+    url: z.string(),
+  })
+  .openapi('RelatedFile')
+
 const GuideSchema = z
   .object({
     id: z.string(),
@@ -132,6 +145,9 @@ const GuideSchema = z
       status: z.enum(['pending', 'delivered', 'failed']).nullable(),
       error: z.string().nullable(),
     }),
+    description: z.string().nullable().openapi({ description: 'Added by the owner once the guide is completed' }),
+    tags: z.array(z.string()),
+    files: z.array(RelatedFileSchema).openapi({ description: 'Related files the owner attached' }),
     createdAt: z.string(),
     updatedAt: z.string(),
     links: z.object({
@@ -263,7 +279,7 @@ app.openapi(
       query: z.object({
         page: z.coerce.number().int().min(1).default(1).openapi({ type: 'integer', default: 1 }),
         perPage: z.coerce.number().int().min(1).max(200).default(50).openapi({ type: 'integer', default: 50, maximum: 200 }),
-        search: z.string().trim().max(200).optional().openapi({ description: 'Only guides whose name contains this' }),
+        search: z.string().trim().max(200).optional().openapi({ description: 'Only guides whose name, description or tags contain this' }),
       }),
     },
     responses: {
@@ -379,7 +395,7 @@ app.openapi(
     path: '/{id}/zip',
     operationId: 'getGuideZip',
     summary: 'Download everything as a zip',
-    description: 'The PDF, screenshots and transcript in one zip.',
+    description: 'The PDF, screenshots, transcript and related files in one zip.',
     request: { params: idParam },
     responses: {
       200: binary(['application/zip'], 'The zip'),
@@ -514,6 +530,129 @@ app.openapi(
   }),
   async (c) => {
     await removeGuide(await findGuide(c.req.valid('param').id, c.get('userId')))
+    return c.body(null, 204)
+  }
+)
+
+// ── Details: description, tags and related files ───────────────────────────
+
+const DetailsSchema = z
+  .object({
+    description: z
+      .string()
+      .max(MAX_DESCRIPTION_LENGTH)
+      .nullable()
+      .optional()
+      .openapi({ description: `Up to ${MAX_DESCRIPTION_LENGTH} characters; null or "" clears it` }),
+    tags: z
+      .array(z.string().max(MAX_TAG_LENGTH))
+      .max(MAX_TAGS)
+      .optional()
+      .openapi({
+        description: `Replaces the tags: up to ${MAX_TAGS}, each up to ${MAX_TAG_LENGTH} characters without commas. Duplicates are dropped`,
+        example: ['onboarding', 'billing'],
+      }),
+  })
+  .openapi('GuideDetails')
+
+app.openapi(
+  route({
+    method: 'patch',
+    path: '/{id}',
+    operationId: 'updateGuide',
+    summary: "Edit a guide's description and tags",
+    description: 'Only for completed guides. Fields you leave out are not changed.',
+    request: { params: idParam, body: { required: true, content: { 'application/json': { schema: DetailsSchema } } } },
+    responses: {
+      200: json(GuideSchema, 'The updated guide'),
+      ...withGuide,
+      409: error('The guide is not completed'),
+    },
+  }),
+  async (c) => {
+    const guide = await findGuide(c.req.valid('param').id, c.get('userId'))
+    const { description, tags } = c.req.valid('json')
+    const updated = await updateDetails(guide, { description: description === null ? '' : description, tags })
+    return c.json(presentGuide(updated), 200)
+  }
+)
+
+const fileParams = idParam.extend({
+  fileId: relatedFileName.openapi({ param: { name: 'fileId', in: 'path' }, example: 'meeting_notes_x8k2m4p9q1.pdf' }),
+})
+
+app.openapi(
+  route({
+    method: 'post',
+    path: '/{id}/files',
+    operationId: 'addGuideFiles',
+    summary: 'Attach related files',
+    description:
+      `Only for completed guides. Send one or more \`files\` fields: up to ${MAX_RELATED_FILE_MB} MB each, ` +
+      `${MAX_RELATED_UPLOAD_MB} MB per request, and ${MAX_RELATED_FILES} files per guide. They count toward your storage ` +
+      'and are included in the zip and on share links.',
+    request: {
+      params: idParam,
+      body: {
+        required: true,
+        content: {
+          'multipart/form-data': {
+            schema: z.object({
+              files: z
+                .union([z.instanceof(File), z.array(z.instanceof(File))], { message: 'files must be file uploads' })
+                .openapi({ type: 'array', items: { type: 'string', format: 'binary' } }),
+            }),
+          },
+        },
+      },
+    },
+    responses: {
+      201: json(GuideSchema, 'The guide with its files'),
+      ...withGuide,
+      409: error('The guide is not completed'),
+      413: error('A file or the request is too large, or over your storage quota'),
+      502: error('File storage rejected the upload'),
+    },
+  }),
+  async (c) => {
+    const guide = await findGuide(c.req.valid('param').id, c.get('userId'))
+    const { files } = c.req.valid('form')
+    const updated = await attachFiles(guide, c.get('userId'), Array.isArray(files) ? files : [files])
+    return c.json(presentGuide(updated), 201)
+  }
+)
+
+app.openapi(
+  route({
+    method: 'get',
+    path: '/{id}/files/{fileId}',
+    operationId: 'getGuideFile',
+    summary: 'Download a related file',
+    request: { params: fileParams },
+    responses: {
+      200: binary(['application/octet-stream'], 'The file'),
+      ...common,
+      404: error('Guide or file not found'),
+    },
+  }),
+  async (c) => {
+    const { id, fileId } = c.req.valid('param')
+    return relatedFileResponse(await findGuide(id, c.get('userId')), fileId)
+  }
+)
+
+app.openapi(
+  route({
+    method: 'delete',
+    path: '/{id}/files/{fileId}',
+    operationId: 'deleteGuideFile',
+    summary: 'Remove a related file',
+    request: { params: fileParams },
+    responses: { 204: { description: 'Removed' }, ...common, 404: error('Guide or file not found') },
+  }),
+  async (c) => {
+    const { id, fileId } = c.req.valid('param')
+    await deleteRelatedFile(await findGuide(id, c.get('userId')), fileId)
     return c.body(null, 204)
   }
 )

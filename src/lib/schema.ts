@@ -2,7 +2,8 @@
 // missing from existing ones. Fields, rules and indexes you change in the
 // PocketBase dashboard are left alone.
 //
-//   guides     one per upload: status, the video, the frames and the PDF
+//   guides     one per upload: status, the video, the frames, the PDF, and the
+//              description, tags and related files the owner adds
 //   api_keys   API keys (only a SHA-256 hash of each key is stored)
 //   requests   a log of every request to this app
 //   share_links  read-only public links to guides
@@ -11,6 +12,7 @@
 // Users are PocketBase's built-in `users` auth collection.
 
 import type { CollectionField, CollectionModel } from 'pocketbase'
+import { MAX_RELATED_FILE_BYTES, MAX_RELATED_FILES } from './limits'
 import { isNotFound, pb } from './pb'
 
 const MB = 1024 * 1024
@@ -69,6 +71,10 @@ function definitions(usersId: string, apiKeysId: string, guidesId: string): Coll
         { name: 'callbackUrl', type: 'text', max: 2000 },
         { name: 'webhookStatus', type: 'select', maxSelect: 1, values: ['pending', 'delivered', 'failed'] },
         { name: 'webhookError', type: 'text', max: 1000 },
+        // Details the owner adds once the guide is completed
+        { name: 'description', type: 'text', max: 5000 },
+        { name: 'tags', type: 'json', maxSize: 10_000 }, // string[]
+        { name: 'relatedFiles', type: 'file', maxSelect: MAX_RELATED_FILES, maxSize: MAX_RELATED_FILE_BYTES, protected: true },
         ...timestamps,
       ],
       indexes: [

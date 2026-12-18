@@ -236,6 +236,17 @@ that doesn't fit spills to disk instead of getting the process killed. A guide
 that was still processing when the server stopped goes back in the queue on the
 next start, and leftover temporary folders are deleted.
 
+### Details: description, tags and related files
+
+Once a guide is completed, its owner can add a **description**, **tags** and
+**related files** (notes, documents, anything that goes with the guide) in the
+**Details** panel of its page, or with `PATCH /api/guides/:id` and
+`POST /api/guides/:id/files`. A guide can have up to 20 tags (40 characters
+each, no commas) and 20 related files of up to 100 MB each. Related files count
+toward the storage quota, are included in the zip, and are always served as
+downloads, never displayed on this site. Searching guides matches the name,
+description and tags. Share pages show the details read-only.
+
 ### Share links
 
 The owner of a completed guide can create **share links** on its page, or with
@@ -270,7 +281,8 @@ button, which sends a `ping`.
 
 A finished guide can be downloaded as one zip: `<name>/<name>.pdf`,
 `<name>/screenshots/screenshot-001.png`, … and
-`<name>/transcript.{txt,srt,vtt}`. The original video isn't included. The zip
+`<name>/transcript.{txt,srt,vtt}` and `<name>/files/…` (the related files).
+The original video isn't included. The zip
 is built while it downloads, streaming each file from PocketBase in turn, so
 it uses almost no memory or disk. Files are stored without recompression,
 since PNG and PDF are compressed already.
@@ -280,7 +292,7 @@ since PNG and PDF are compressed already.
 | Collection | Contents |
 | --- | --- |
 | `users` | PocketBase's built-in auth collection. Accounts are created by an admin in the dashboard; there is no public signup |
-| `guides` | `user`, `status`, `videoName`, `interval`, `frameCount`, `durationSeconds`, `width`, `height`, `videoBytes`, `sizeBytes`, `progress` (JSON: `step`, `done`, `total`), `errorMessage`, `errorDetails`, `transcriptStatus`, `transcriptSegments` (JSON: `start`, `end`, `text`), `transcriptError`, `transcriptDetails`, `callbackUrl`, `webhookStatus`, `webhookError`, and four protected file fields: `video`, `frames` (one PNG per screenshot, with 480px thumbnails), `pdf` and `transcript` (`.txt`, `.srt`, `.vtt`) |
+| `guides` | `user`, `status`, `videoName`, `interval`, `frameCount`, `durationSeconds`, `width`, `height`, `videoBytes`, `sizeBytes`, `progress` (JSON: `step`, `done`, `total`), `errorMessage`, `errorDetails`, `transcriptStatus`, `transcriptSegments` (JSON: `start`, `end`, `text`), `transcriptError`, `transcriptDetails`, `callbackUrl`, `webhookStatus`, `webhookError`, `description`, `tags` (JSON: a list of strings), and five protected file fields: `video`, `frames` (one PNG per screenshot, with 480px thumbnails), `pdf`, `transcript` (`.txt`, `.srt`, `.vtt`) and `relatedFiles` (added by the owner) |
 | `api_keys` | `user`, `name`, `prefix` (first characters), `keyHash` (SHA-256, hidden), `lastUsedAt`, `revokedAt` |
 | `requests` | The request log: `method`, `path`, `query`, `status`, `durationMs`, `apiKey`, `user`, `ip`, `userAgent`, `created` |
 | `share_links` | `user`, `guide`, `token` (hidden), `expiresAt`, `revokedAt`, `lastViewedAt` |
@@ -379,12 +391,16 @@ also works with client generators. Invalid input gets `400` with
 | GET | `/api/openapi.json` | OpenAPI 3.1 spec (no key needed) |
 | GET | `/docs` | Swagger UI for the spec (no key needed) |
 | POST | `/api/guides` | Upload a video and queue a guide (see below) |
-| GET | `/api/guides` | Your guides, newest first: `?page=` (from 1), `?perPage=` (default 50, max 200), `?search=` (part of the name) |
-| GET | `/api/guides/:id` | A guide's status, progress or queue position, and links |
+| GET | `/api/guides` | Your guides, newest first: `?page=` (from 1), `?perPage=` (default 50, max 200), `?search=` (part of the name, description or a tag) |
+| GET | `/api/guides/:id` | A guide's status, progress or queue position, details, and links |
+| PATCH | `/api/guides/:id` | Edit a completed guide's details. JSON body `{"description": "...", "tags": ["..."]}`; fields left out are unchanged, `tags` replaces the list. `409` until the guide is completed |
+| POST | `/api/guides/:id/files` | Attach related files to a completed guide: `multipart/form-data` with one or more `files` fields |
+| GET | `/api/guides/:id/files/:fileId` | Download a related file (`fileId` is its `id` in the guide's `files`) |
+| DELETE | `/api/guides/:id/files/:fileId` | Remove a related file |
 | GET | `/api/guides/:id/events` | Follow progress as server-sent events: an `update` event with the guide on every change, ending once it's finished |
 | POST | `/api/guides/:id/retry` | Queue a failed guide again, with its stored video (`409` unless it failed) |
 | GET | `/api/guides/:id/pdf` | Download the PDF (`?download=false` to view it in the browser) |
-| GET | `/api/guides/:id/zip` | Download the PDF, screenshots and transcript as a zip (`409` until the guide is finished) |
+| GET | `/api/guides/:id/zip` | Download the PDF, screenshots, transcript and related files as a zip (`409` until the guide is finished) |
 | GET | `/api/guides/:id/transcript` | Download the transcript: `?format=txt` (default), `srt`, `vtt`, or `json` (timed segments). `404` if there is none |
 | GET | `/api/guides/:id/video` | Download the uploaded video |
 | GET | `/api/guides/:id/frames` | List the screenshots with their timestamps |
@@ -503,7 +519,7 @@ See [getting-started.md](.md/getting-started.md) for a full walkthrough.
 | --- | --- |
 | `/login` | Sign in |
 | `/` | Upload a recording; your guides, 25 per page, with search, progress and storage used (when there's a quota) |
-| `/guides/:id` | A guide: live progress or queue position while processing, errors with a **Retry** button, the transcript, a screenshot gallery captioned with what was said, downloads (zip, PDF, transcript, video), share links, delete |
+| `/guides/:id` | A guide: live progress or queue position while processing, errors with a **Retry** button, downloads (zip, PDF, transcript, video) and delete, then tabs for details (description, tags, related files), a screenshot gallery captioned with what was said, the transcript and share links. The URL hash opens a tab, e.g. `#details` |
 | `/keys` | Create and revoke API keys. A new key is shown once |
 | `/webhooks` | Set the default webhook URL, see or replace the signing secret, send a test event |
 | `/s/:token` | A guide shared with a link: read-only, no sign-in |
@@ -575,7 +591,11 @@ recordings) and `node_modules/`.
 - Rate limits, `?wait=true`, progress streams and webhook retries live in the
   app's memory, so a restart resets the limits and drops pending webhook
   retries.
-- A guide can't be deleted while it is still processing (`409`).
+- A guide can't be deleted while it is still processing (`409`), and details
+  can only be added once it is completed.
+- Related files: up to 20 per guide, 100 MB each and 250 MB per upload
+  (`MAX_RELATED_*` in `src/lib/limits.ts`). Like videos, they are held in
+  memory while they are received.
 - Transcription runs on the CPU. With `base.en` on 2 cores, a 20-second
   recording took about 3 seconds end to end; bigger models are slower. Guides made
   before transcription was added aren't transcribed retroactively.

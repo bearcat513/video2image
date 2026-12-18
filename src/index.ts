@@ -4,7 +4,7 @@ import type { Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { logger } from 'hono/logger'
 import { backfillGuideSizes } from './lib/guides'
-import { MAX_REQUEST_BYTES, MAX_UPLOAD_MB, STORAGE_QUOTA_BYTES, uploadLimit } from './lib/limits'
+import { MAX_REQUEST_BYTES, MAX_UPLOAD_MB, relatedFilesLimit, STORAGE_QUOTA_BYTES, uploadLimit } from './lib/limits'
 import { hasQpdf, missingDependencies } from './lib/media'
 import { connectPocketBase, pb } from './lib/pb'
 import { startQueue } from './lib/queue'
@@ -82,13 +82,17 @@ app.get('/api', (c) =>
     endpoints: {
       'GET /health': 'Check that ffmpeg and ImageMagick are available',
       'POST /api/guides': `multipart/form-data: video=<file, up to ${MAX_UPLOAD_MB} MB>, interval=<seconds, default 2>, callbackUrl=<optional webhook URL>; ?wait=true to block`,
-      'GET /api/guides': 'List your guides (?page, ?perPage, ?search)',
+      'GET /api/guides': 'List your guides (?page, ?perPage, ?search by name, description or tag)',
       'GET /api/guides/:id': 'Guide status, progress and queue position',
+      'PATCH /api/guides/:id': 'Edit a completed guide\'s description and tags (JSON: {"description": "...", "tags": ["..."]})',
+      'POST /api/guides/:id/files': 'Attach related files to a completed guide (multipart/form-data: files=<file>, repeatable)',
+      'GET /api/guides/:id/files/:fileId': 'Download a related file',
+      'DELETE /api/guides/:id/files/:fileId': 'Remove a related file',
       'GET /api/guides/:id/events': 'Follow progress as server-sent events',
       'POST /api/guides/:id/retry': 'Queue a failed guide again',
       'GET /api/guides/:id/pdf': 'Download the PDF (?download=false to view inline)',
       'GET /api/guides/:id/video': 'Download the uploaded video',
-      'GET /api/guides/:id/zip': 'Download the PDF, screenshots and transcript as a zip',
+      'GET /api/guides/:id/zip': 'Download the PDF, screenshots, transcript and related files as a zip',
       'GET /api/guides/:id/transcript': 'Download the transcript (?format=txt, srt, vtt or json)',
       'GET /api/guides/:id/frames': 'List extracted screenshots',
       'GET /api/guides/:id/frames/:index': 'A single screenshot (PNG, 1-based; ?thumb=true for a thumbnail)',
@@ -129,6 +133,7 @@ app.use('/api/*', requireApiKey)
 // Uploads and retries: the rate limit first, so a rejected upload isn't received
 app.use('/api/guides', limitUploads, uploadLimit)
 app.use('/api/guides/:id/retry', limitUploads)
+app.use('/api/guides/:id/files', relatedFilesLimit)
 app.route('/api/guides', guides)
 
 // Public share pages: /s/<token>

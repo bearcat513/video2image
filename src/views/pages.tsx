@@ -1,7 +1,23 @@
 import type { FC } from 'hono/jsx'
 import type { ApiKey } from '../lib/apiKeys'
-import { type Guide, type GuidePage as GuideList, isRunning } from '../lib/guides'
-import { formatBytes, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, UPLOAD_TOO_LARGE } from '../lib/limits'
+import {
+  type Guide,
+  type GuidePage as GuideList,
+  isRunning,
+  MAX_DESCRIPTION_LENGTH,
+  MAX_TAG_LENGTH,
+  MAX_TAGS,
+  relatedFileLabel,
+} from '../lib/guides'
+import {
+  formatBytes,
+  MAX_RELATED_FILE_BYTES,
+  MAX_RELATED_FILE_MB,
+  MAX_RELATED_FILES,
+  MAX_UPLOAD_BYTES,
+  MAX_UPLOAD_MB,
+  UPLOAD_TOO_LARGE,
+} from '../lib/limits'
 import type { User } from '../lib/session'
 import { isActive, SHARE_EXPIRY_DAYS, type ShareLink } from '../lib/shareLinks'
 import { formatTimestamp, segmentsByFrame } from '../lib/transcribe'
@@ -103,7 +119,13 @@ export const GuidesPage: FC<{
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px">
           <h2 style="margin:0">Your guides</h2>
           <form method="get" action="/" class="row" role="search">
-            <input type="search" name="q" value={search} placeholder="Search by name" aria-label="Search by name" />
+            <input
+              type="search"
+              name="q"
+              value={search}
+              placeholder="Search by name, description or tag"
+              aria-label="Search by name, description or tag"
+            />
             <button type="submit">Search</button>
             {search ? <a href="/" class="small">Clear</a> : null}
           </form>
@@ -128,6 +150,7 @@ export const GuidesPage: FC<{
                   <tr>
                     <td>
                       <a href={`/guides/${g.id}`}>{g.videoName}</a>
+                      <Tags tags={g.tags} link />
                     </td>
                     <td>
                       <StatusBadge status={g.status} />
@@ -327,32 +350,222 @@ export const GuidePage: FC<{
         </div>
       </section>
 
-      {!shared && guide.status === 'completed' ? <SharePanel guide={guide} links={shareLinks} /> : null}
-
-      {running ? null : <TranscriptPanel guide={guide} base={base} />}
-
-      {guide.frames.length > 0 ? (
-        <section class="panel">
-          <h2>Screenshots</h2>
-          <div class="gallery">
-            {(() => {
-              const speech = segmentsByFrame(guide.transcriptSegments ?? [], guide.frames.length, guide.interval)
-              return guide.frames.map((_, i) => (
-                <figure>
-                  <a href={`${base}/frames/${i + 1}`} target="_blank">
-                    <img src={`${base}/frames/${i + 1}?thumb=true`} loading="lazy" alt={`Screenshot ${i + 1}`} />
-                  </a>
-                  <figcaption>
-                    #{i + 1} · {formatSeconds(i * guide.interval)}
-                  </figcaption>
-                  {speech[i]!.length > 0 ? <p class="caption">{speech[i]!.map((s) => s.text).join(' ')}</p> : null}
-                </figure>
-              ))
-            })()}
-          </div>
-        </section>
-      ) : null}
+      <Tabs
+        // A share link was just made: open the Share tab, where it's listed
+        initial={newShareUrl ? 'share' : undefined}
+        tabs={[
+          guide.status === 'completed' ? { id: 'details', label: 'Details', content: DetailsPanel({ guide, base, shared }) } : null,
+          guide.frames.length > 0
+            ? { id: 'screenshots', label: 'Screenshots', count: guide.frames.length, content: <ScreenshotsPanel guide={guide} base={base} /> }
+            : null,
+          running ? null : { id: 'transcript', label: 'Transcript', content: TranscriptPanel({ guide, base }) },
+          !shared && guide.status === 'completed'
+            ? {
+                id: 'share',
+                label: 'Share',
+                count: shareLinks.filter(({ link }) => isActive(link)).length || undefined,
+                content: <SharePanel guide={guide} links={shareLinks} />,
+              }
+            : null,
+        ]}
+      />
     </Layout>
+  )
+}
+
+interface Tab {
+  /** The id of the panel's <section>, also the URL hash that opens it. */
+  id: string
+  label: string
+  count?: number
+  content: unknown
+}
+
+/**
+ * Switches between the panels with a script; without JavaScript every panel
+ * is shown, one after another, and the tab bar links to each of them. The
+ * URL hash (#details, #share...) says which tab is open, so links and
+ * redirects can open one; otherwise `initial`, else the first.
+ */
+const Tabs: FC<{ tabs: (Tab | null)[]; initial?: string }> = ({ tabs, initial }) => {
+  const shown = tabs.filter((t): t is Tab => t !== null && t.content != null)
+  if (shown.length === 0) return null
+  return (
+    <div class="tabs" data-initial={initial}>
+      <nav class="tablist" role="tablist" aria-label="Guide sections">
+        {shown.map((t) => (
+          <a role="tab" id={`tab-${t.id}`} href={`#${t.id}`} aria-controls={t.id}>
+            {t.label}
+            {t.count !== undefined ? <span class="count">{t.count}</span> : null}
+          </a>
+        ))}
+      </nav>
+      {shown.map((t) => t.content)}
+      <script dangerouslySetInnerHTML={{ __html: tabsScript }} />
+    </div>
+  )
+}
+
+const tabsScript = `
+(() => {
+  const root = document.currentScript.parentElement;
+  const tabs = [...root.querySelectorAll('[role=tab]')];
+  const ids = tabs.map((t) => t.getAttribute('aria-controls'));
+  const panels = ids.map((id) => document.getElementById(id));
+  panels.forEach((p, i) => { p.setAttribute('role', 'tabpanel'); p.setAttribute('aria-labelledby', tabs[i].id); });
+  const show = (id, focus) => {
+    if (!ids.includes(id)) id = ids[0];
+    tabs.forEach((t, i) => {
+      const on = ids[i] === id;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+      panels[i].hidden = !on;
+      if (on && focus) t.focus();
+    });
+  };
+  const open = (id, focus) => { history.replaceState(null, '', '#' + id); show(id, focus); };
+  tabs.forEach((t, i) => {
+    t.addEventListener('click', (e) => { e.preventDefault(); open(ids[i]); });
+    t.addEventListener('keydown', (e) => {
+      const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (next === undefined) return;
+      e.preventDefault();
+      open(ids[(next + tabs.length) % tabs.length], true);
+    });
+  });
+  addEventListener('hashchange', () => show(location.hash.slice(1)));
+  root.classList.add('tabs-ready');
+  show(location.hash.slice(1) || root.dataset.initial);
+})();
+`
+
+const ScreenshotsPanel: FC<{ guide: Guide; base: string }> = ({ guide, base }) => {
+  const speech = segmentsByFrame(guide.transcriptSegments ?? [], guide.frames.length, guide.interval)
+  return (
+    <section class="panel" id="screenshots">
+      <h2>Screenshots</h2>
+      <div class="gallery">
+        {guide.frames.map((_, i) => (
+          <figure>
+            <a href={`${base}/frames/${i + 1}`} target="_blank">
+              <img src={`${base}/frames/${i + 1}?thumb=true`} loading="lazy" alt={`Screenshot ${i + 1}`} />
+            </a>
+            <figcaption>
+              #{i + 1} · {formatSeconds(i * guide.interval)}
+            </figcaption>
+            {speech[i]!.length > 0 ? <p class="caption">{speech[i]!.map((s) => s.text).join(' ')}</p> : null}
+          </figure>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+/** Tags as small labels; `link` makes each one search the guides list. */
+const Tags: FC<{ tags: string[] | null; link?: boolean }> = ({ tags, link }) =>
+  tags?.length ? (
+    <ul class="tags">
+      {tags.map((t) => (
+        <li>{link ? <a href={`/?q=${encodeURIComponent(t)}`}>{t}</a> : t}</li>
+      ))}
+    </ul>
+  ) : null
+
+/**
+ * The description, tags and related files the owner adds to a completed
+ * guide: editable for the owner, read-only (and only if there are any) on
+ * share pages.
+ */
+const DetailsPanel: FC<{ guide: Guide; base: string; shared?: boolean }> = ({ guide, base, shared }) => {
+  const files = guide.relatedFiles ?? []
+  const tags = guide.tags ?? []
+  if (shared && !guide.description && tags.length === 0 && files.length === 0) return null
+  const fileList =
+    files.length > 0 ? (
+      <ul class="files">
+        {files.map((stored) => (
+          <li>
+            <a href={`${base}/files/${encodeURIComponent(stored)}`}>{relatedFileLabel(stored)}</a>
+            {shared ? null : (
+              <form
+                class="inline"
+                method="post"
+                action={`${base}/files/${encodeURIComponent(stored)}/delete`}
+                onsubmit="return confirm('Remove this file from the guide?')"
+              >
+                <button class="link danger" type="submit">Remove</button>
+              </form>
+            )}
+          </li>
+        ))}
+      </ul>
+    ) : null
+
+  if (shared) {
+    return (
+      <section class="panel" id="details">
+        <h2>Details</h2>
+        {guide.description ? <p class="description">{guide.description}</p> : null}
+        <Tags tags={tags} />
+        {files.length > 0 ? (
+          <>
+            <h3>Related files</h3>
+            {fileList}
+          </>
+        ) : null}
+      </section>
+    )
+  }
+
+  const room = MAX_RELATED_FILES - files.length
+  return (
+    <section class="panel" id="details">
+      <h2>Details</h2>
+      <form method="post" action={`${base}/details`} class="details-form">
+        <label>
+          Description
+          <textarea name="description" rows={4} maxlength={MAX_DESCRIPTION_LENGTH} placeholder="What this guide shows, who it's for…">
+            {guide.description ?? ''}
+          </textarea>
+        </label>
+        <label>
+          Tags, separated by commas
+          <input
+            type="text"
+            name="tags"
+            value={tags.join(', ')}
+            placeholder="e.g. onboarding, billing"
+            maxlength={MAX_TAGS * (MAX_TAG_LENGTH + 2)}
+          />
+        </label>
+        <div>
+          <button class="primary" type="submit">Save details</button>
+        </div>
+      </form>
+
+      <h3>Related files</h3>
+      {fileList ?? <p class="muted">No related files yet.</p>}
+      {room > 0 ? (
+        <form method="post" action={`${base}/files`} enctype="multipart/form-data" class="row" style="margin-top:12px">
+          <label>
+            Add files
+            <input
+              type="file"
+              name="files"
+              multiple
+              required
+              onchange={`const big = [...this.files].find((f) => f.size > ${MAX_RELATED_FILE_BYTES}); this.setCustomValidity(this.files.length > ${room} ? 'This guide has room for ${room} more ${room === 1 ? 'file' : 'files'}.' : big ? big.name + ' is larger than ${MAX_RELATED_FILE_MB} MB.' : ''); this.reportValidity()`}
+            />
+          </label>
+          <button type="submit">Upload</button>
+        </form>
+      ) : null}
+      <p class="muted" style="margin:12px 0 0">
+        Attach notes, documents or anything else that goes with this guide: up to {MAX_RELATED_FILES} files of{' '}
+        {MAX_RELATED_FILE_MB} MB each. They are included in the zip, and people with a share link can see the
+        description, tags and files.
+      </p>
+    </section>
   )
 }
 
@@ -483,7 +696,7 @@ const TranscriptPanel: FC<{ guide: Guide; base: string }> = ({ guide, base }) =>
       body = <p class="muted">This guide was made before transcription was added, so it has no transcript.</p>
   }
   return (
-    <section class="panel">
+    <section class="panel" id="transcript">
       <h2>Transcript</h2>
       {body}
     </section>

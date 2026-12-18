@@ -84,6 +84,31 @@ input[type=url], input[type=search] {
 .pager { display: flex; gap: 12px; align-items: center; justify-content: flex-end; margin-top: 14px; font-size: 14px; }
 .small { font-size: 13px; }
 .shared-banner { color: var(--muted); font-size: 14px; margin-bottom: 16px; }
+h3 { font-size: 15px; margin: 20px 0 8px; }
+textarea {
+  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; width: 100%; resize: vertical;
+}
+.details-form { display: grid; gap: 12px; }
+.details-form input[type=text] { width: 100%; }
+.description { white-space: pre-wrap; margin: 0 0 12px; }
+ul.tags { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+ul.tags li { font-size: 12px; padding: 1px 8px; border-radius: 99px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); }
+ul.tags a { color: inherit; text-decoration: none; }
+ul.files { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+ul.files li form { margin-left: 10px; }
+button.link.danger { color: var(--danger); font-size: 13px; }
+.tablist { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+.tablist a {
+  padding: 8px 14px; color: var(--muted); text-decoration: none; font-weight: 500;
+  border-bottom: 2px solid transparent; margin-bottom: -1px; display: flex; gap: 6px; align-items: center;
+}
+.tablist a:hover { color: var(--text); }
+.tablist a[aria-selected=true] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+.tablist a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
+.tablist .count { font-size: 12px; padding: 0 7px; border-radius: 99px; background: var(--bg); border: 1px solid var(--border); font-weight: 500; }
+[role=tabpanel][hidden] { display: none; }
+/* The tab names the panel once tabs are working */
+.tabs-ready [role=tabpanel] > h2:first-child { display: none; }
 `
 
 export function formatDate(value: string): string {

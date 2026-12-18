@@ -1,6 +1,6 @@
 // A guide as the API and webhooks show it.
 
-import type { Guide, Progress } from './guides'
+import { type Guide, type Progress, relatedFileLabel } from './guides'
 
 /** The app's public URL, if set: used for links where there's no request to take it from (webhooks). */
 export const APP_URL = process.env.APP_URL?.trim().replace(/\/+$/, '') || ''
@@ -20,6 +20,9 @@ export interface PresentedGuide {
   error: { message: string; details?: string } | null
   transcript: { status: 'completed' | 'no_audio' | 'failed' | null; error: string | null; text: string | null }
   webhook: { url: string | null; status: 'pending' | 'delivered' | 'failed' | null; error: string | null }
+  description: string | null
+  tags: string[]
+  files: { id: string; name: string; url: string }[]
   createdAt: string
   updatedAt: string
   links: {
@@ -63,6 +66,13 @@ export function presentGuide(guide: Guide, opts: { origin?: string; queuePositio
       status: guide.webhookStatus || null,
       error: guide.webhookError || null,
     },
+    description: guide.description || null,
+    tags: guide.tags ?? [],
+    files: (guide.relatedFiles ?? []).map((stored) => ({
+      id: stored,
+      name: relatedFileLabel(stored),
+      url: `${base}/files/${encodeURIComponent(stored)}`,
+    })),
     createdAt: guide.created,
     updatedAt: guide.updated,
     links: {

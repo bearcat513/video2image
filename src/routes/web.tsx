@@ -11,7 +11,7 @@ import * as z from 'zod'
 import { createApiKey, listApiKeys, revokeApiKey } from '../lib/apiKeys'
 import { clientIp, publicOrigin } from '../lib/clientIp'
 import { getGuide, type Guide, listGuides, storageUsed } from '../lib/guides'
-import { formLimit, LOGIN_RATE_LIMIT, STORAGE_QUOTA_BYTES, uploadLimit } from '../lib/limits'
+import { formLimit, LOGIN_RATE_LIMIT, relatedFilesLimit, STORAGE_QUOTA_BYTES, uploadLimit } from '../lib/limits'
 import { queuePosition, queuePositions } from '../lib/queue'
 import { RateLimiter } from '../lib/rateLimit'
 import { signIn, signOut } from '../lib/session'
@@ -28,16 +28,20 @@ import { type AppEnv, checkUploadRate, formatWait, requireUser } from '../middle
 import { GuidePage, GuidesPage, KeysPage, LoginPage, WebhooksPage } from '../views/pages'
 import { uploadSchema } from './guides'
 import {
+  attachFiles,
+  deleteRelatedFile,
   frameResponse,
   guideEvents,
   pdfResponse,
   recordId,
+  relatedFileResponse,
   removeGuide,
   requireCompleted,
   retryGuide,
   startGuide,
   transcriptFormat,
   transcriptResponse,
+  updateDetails,
   videoResponse,
   zipResponse,
 } from './shared'
@@ -198,6 +202,46 @@ app.get('/guides/:id/video', async (c) =>
 app.get('/guides/:id/frames/:index', async (c) =>
   frameResponse(await findGuide(c.req.param('id'), c.get('userId')), c.req.param('index'), c.req.query('thumb') === 'true')
 )
+
+// ------------------------------------------------------------------ details
+
+app.post('/guides/:id/details', formLimit, async (c) => {
+  const guide = await findGuide(c.req.param('id'), c.get('userId'))
+  const form = await c.req.parseBody()
+  const text = (v: unknown) => (typeof v === 'string' ? v : '')
+  return showingErrors(
+    c,
+    async () => {
+      await updateDetails(guide, { description: text(form.description), tags: text(form.tags).split(',') })
+      return c.redirect(`/guides/${guide.id}#details`, 303)
+    },
+    (error) => renderGuide(c, guide, { error })
+  )
+})
+
+app.post('/guides/:id/files', relatedFilesLimit, async (c) => {
+  const guide = await findGuide(c.req.param('id'), c.get('userId'))
+  return showingErrors(
+    c,
+    async () => {
+      const files = (await c.req.parseBody({ all: true })).files
+      const list = (Array.isArray(files) ? files : [files]).filter((f): f is File => f instanceof File)
+      await attachFiles(guide, c.get('userId'), list)
+      return c.redirect(`/guides/${guide.id}#details`, 303)
+    },
+    (error) => renderGuide(c, guide, { error })
+  )
+})
+
+app.get('/guides/:id/files/:name', async (c) =>
+  relatedFileResponse(await findGuide(c.req.param('id'), c.get('userId')), c.req.param('name'))
+)
+
+app.post('/guides/:id/files/:name/delete', async (c) => {
+  const guide = await findGuide(c.req.param('id'), c.get('userId'))
+  await deleteRelatedFile(guide, c.req.param('name'))
+  return c.redirect(`/guides/${guide.id}#details`, 303)
+})
 
 app.post('/guides/:id/delete', async (c) => {
   await removeGuide(await findGuide(c.req.param('id'), c.get('userId')))
