@@ -9,8 +9,11 @@ Coolify can deploy the repository's `docker-compose.yml` as one resource:
 
 1. **+ New → Application**, choose your repository, and set **Build Pack** to
    **Docker Compose** (**Docker Compose Location** `/docker-compose.yml`).
-2. Under **Environment Variables**, set `PB_SUPERUSER_EMAIL` and
-   `PB_SUPERUSER_PASSWORD` (and `APP_URL` if needed; see Troubleshooting).
+2. Under **Environment Variables**, set `PB_SUPERUSER_EMAIL`,
+   `PB_SUPERUSER_PASSWORD`, `APP_URL` (the app's public URL, for share links
+   and webhooks) and `TRUST_PROXY=true` (Coolify's proxy sets
+   `X-Forwarded-For`). See [step 4](#4-set-environment-variables) for the
+   optional limits.
 3. Give the `app` service a domain, e.g. `https://video2image.example.com`
    (port `3000`). Optionally give `pocketbase` one for its dashboard (port
    `8090`).
@@ -137,7 +140,9 @@ Under **Environment Variables**:
 | `PB_SUPERUSER_EMAIL` | yes | The superuser from step 1 |
 | `PB_SUPERUSER_PASSWORD` | yes | Its password. Tick **Is Secret** / lock it |
 | `PORT` | no | Port the server listens on (default `3000`). If you change it, change **Ports Exposes** to match |
-| `APP_URL` | no | The app's public URL, e.g. `https://video2image.example.com`. Only needed if form posts fail with `403` (see Troubleshooting) |
+| `APP_URL` | recommended | The app's public URL, e.g. `https://video2image.example.com`. Used for share link URLs and the links in webhooks, and by the CSRF check (see Troubleshooting) |
+| `TRUST_PROXY` | recommended | `true`: Coolify's proxy (Traefik or Caddy) sets `X-Forwarded-For`, so the app logs and rate-limits the client's IP instead of the proxy's. `2` if Cloudflare's proxy is in front of Coolify too |
+| `MAX_CONCURRENT_GUIDES`, `MAX_FRAMES`, `LOGIN_RATE_LIMIT`, `UPLOAD_RATE_LIMIT`, `STORAGE_QUOTA_MB`, `REQUEST_LOG_DAYS` | no | Limits; see the README's Configuration table. The defaults suit a small team |
 
 These are runtime variables; none of them need **Build Variable** checked.
 
@@ -228,15 +233,18 @@ the PocketBase dashboard or API.
   stops at 100 MB). Compress long recordings first, for example
   `ffmpeg -i in.mov -vcodec libx264 -crf 28 out.mp4`.
 - **Long requests:** `?wait=true` holds the connection open while the guide
-  is built. For long videos, upload without `wait` and poll
-  `GET /api/guides/:id` instead, so the request isn't cut off by an idle
-  timeout in Bun or the proxy.
-- **No queue:** guides start as soon as they're uploaded, with no limit on how
-  many run at once. Size the server for the number of concurrent uploads you
-  expect; `ffmpeg` and ImageMagick are CPU- and memory-heavy. You can cap the
-  container under **Resource Limits** in Coolify.
-- **One app instance:** on startup the app marks every unfinished guide as
-  failed, so don't run more than one replica against the same PocketBase.
+  waits in the queue and is built. For long videos, upload without `wait` and
+  follow `GET /api/guides/:id/events`, poll `GET /api/guides/:id`, or set a
+  webhook, so the request isn't cut off by an idle timeout in Bun or the proxy.
+- **Queue:** guides are processed one at a time by default
+  (`MAX_CONCURRENT_GUIDES`), so memory use stays the same however many people
+  upload. Size the server for one guide at a time, times that setting; `ffmpeg`
+  and ImageMagick are CPU- and memory-heavy. You can cap the container under
+  **Resource Limits** in Coolify.
+- **One app instance:** the queue isn't shared between instances, and on
+  startup the app requeues every guide that is processing. Don't run more than
+  one replica against the same PocketBase. A redeploy requeues the guides the
+  old container was working on, so they start again from the beginning.
 - **Key scope:** a key has full access to its owner's guides, including
   deleting them, and no access to anyone else's.
 

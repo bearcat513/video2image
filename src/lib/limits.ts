@@ -39,3 +39,47 @@ export const formLimit = limit(MB, 'The request is too large.')
  * what went wrong.
  */
 export const MAX_REQUEST_BYTES = 16 * 1024 * MB
+
+// ── Limits set by environment variables ────────────────────────────────────
+
+/** A whole number from the environment; `fallback` when unset or invalid. 0 turns a limit off. */
+export function envInt(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim()
+  if (!raw) return fallback
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 0) {
+    console.warn(`Ignoring ${name}=${raw}: expected a whole number, 0 or more. Using ${fallback}.`)
+    return fallback
+  }
+  return n
+}
+
+/** How many guides are processed at the same time. */
+export const MAX_CONCURRENT_GUIDES = Math.max(1, envInt('MAX_CONCURRENT_GUIDES', 1))
+
+/** The most screenshots one guide may have (0 = no limit). */
+export const MAX_FRAMES = envInt('MAX_FRAMES', 2000)
+
+/** Sign-in attempts allowed per IP address per minute (0 = no limit). */
+export const LOGIN_RATE_LIMIT = envInt('LOGIN_RATE_LIMIT', 10)
+
+/** Uploads and retries allowed per user per hour (0 = no limit). */
+export const UPLOAD_RATE_LIMIT = envInt('UPLOAD_RATE_LIMIT', 30)
+
+/** Storage each user may use, in bytes (0 = no quota, the default). */
+export const STORAGE_QUOTA_BYTES = envInt('STORAGE_QUOTA_MB', 0) * MB
+
+/** Days to keep the request log (0 = keep it forever). */
+export const REQUEST_LOG_DAYS = envInt('REQUEST_LOG_DAYS', 90)
+
+/** "1.5 GB" */
+export function formatBytes(bytes: number): string {
+  const units = ['bytes', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit++
+  }
+  return unit === 0 ? `${value} ${units[0]}` : `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`
+}

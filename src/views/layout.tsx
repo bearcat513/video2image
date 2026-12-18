@@ -75,6 +75,15 @@ ol.transcript time { color: var(--muted); font-variant-numeric: tabular-nums; fo
 .login { max-width: 380px; margin: 60px auto; }
 .login form { display: grid; gap: 14px; }
 .login input { width: 100%; }
+select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; }
+input[type=url], input[type=search] {
+  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; min-width: 320px;
+}
+.progress { display: grid; gap: 6px; margin: 4px 0 16px; }
+.progress progress { width: 100%; height: 8px; accent-color: var(--accent); }
+.pager { display: flex; gap: 12px; align-items: center; justify-content: flex-end; margin-top: 14px; font-size: 14px; }
+.small { font-size: 13px; }
+.shared-banner { color: var(--muted); font-size: 14px; margin-bottom: 16px; }
 `
 
 export function formatDate(value: string): string {
@@ -93,7 +102,7 @@ export const Notice: FC<{ kind?: 'error' | 'success'; children?: Child }> = ({ k
   </div>
 )
 
-type Section = 'guides' | 'keys'
+type Section = 'guides' | 'keys' | 'webhooks'
 
 export const Layout: FC<{
   title: string
@@ -101,13 +110,23 @@ export const Layout: FC<{
   section?: Section
   /** Reload the page every N seconds (while a guide is processing). */
   refresh?: number
+  /** Reload every N seconds only when JavaScript is off (pages that update themselves). */
+  noscriptRefresh?: number
+  /** Keep search engines out (share pages). */
+  noindex?: boolean
   children?: Child
-}> = ({ title, user, section, refresh, children }) => (
+}> = ({ title, user, section, refresh, noscriptRefresh, noindex, children }) => (
   <html lang="en">
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       {refresh ? <meta http-equiv="refresh" content={String(refresh)} /> : null}
+      {noscriptRefresh ? (
+        <noscript>
+          <meta http-equiv="refresh" content={String(noscriptRefresh)} />
+        </noscript>
+      ) : null}
+      {noindex ? <meta name="robots" content="noindex, nofollow" /> : null}
       <title>{title} · video-2-image</title>
       <link rel="icon" href="/favicon.ico" sizes="32x32" />
       <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -121,6 +140,7 @@ export const Layout: FC<{
             <nav>
               <a href="/" aria-current={section === 'guides' ? 'page' : undefined}>Guides</a>
               <a href="/keys" aria-current={section === 'keys' ? 'page' : undefined}>API keys</a>
+              <a href="/webhooks" aria-current={section === 'webhooks' ? 'page' : undefined}>Webhooks</a>
               <a href="/docs">API docs</a>
             </nav>
             <div class="who">
@@ -141,9 +161,11 @@ export const ErrorPage: FC<{ status: number; message: string; user?: User }> = (
   <Layout title={`Error ${status}`} user={user}>
     <h1>{status === 404 ? 'Not found' : `Something went wrong (${status})`}</h1>
     <Notice kind="error">{message}</Notice>
-    <p>
-      <a href="/">← Back to your guides</a>
-    </p>
+    {user ? (
+      <p>
+        <a href="/">← Back to your guides</a>
+      </p>
+    ) : null}
   </Layout>
 )
 

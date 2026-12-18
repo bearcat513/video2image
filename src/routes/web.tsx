@@ -1,25 +1,52 @@
-// The web UI: sign in, upload recordings, manage guides and API keys.
-// Pages are rendered on the server with hono/jsx and use plain HTML forms.
+// The web UI: sign in, upload recordings, manage guides, share links, API
+// keys and webhooks. Pages are rendered on the server with hono/jsx and use
+// plain HTML forms.
 
 import { Hono } from 'hono'
+import type { Context } from 'hono'
 import { csrf } from 'hono/csrf'
 import { HTTPException } from 'hono/http-exception'
+import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import * as z from 'zod'
 import { createApiKey, listApiKeys, revokeApiKey } from '../lib/apiKeys'
-import { serveGuideFile } from '../lib/files'
-import { deleteGuide, getGuide, type Guide, isRunning, listGuides, processGuide } from '../lib/guides'
-import { formLimit, uploadLimit } from '../lib/limits'
+import { clientIp, publicOrigin } from '../lib/clientIp'
+import { getGuide, type Guide, listGuides, storageUsed } from '../lib/guides'
+import { formLimit, LOGIN_RATE_LIMIT, STORAGE_QUOTA_BYTES, uploadLimit } from '../lib/limits'
+import { queuePosition, queuePositions } from '../lib/queue'
+import { RateLimiter } from '../lib/rateLimit'
 import { signIn, signOut } from '../lib/session'
-import { type AppEnv, requireUser } from '../middleware'
-import { GuidePage, GuidesPage, KeysPage, LoginPage } from '../views/pages'
-import { guideZipResponse } from '../lib/zip'
-import { recordId, startGuide, transcriptFormat, transcriptResponse, uploadSchema } from './guides'
+import { createShareLink, listShareLinks, revokeShareLink, SHARE_EXPIRY_DAYS, shareUrl } from '../lib/shareLinks'
+import {
+  ALLOW_PRIVATE,
+  getWebhookSettings,
+  regenerateWebhookSecret,
+  saveWebhookUrl,
+  sendTestWebhook,
+  webhookUrlProblem,
+} from '../lib/webhooks'
+import { type AppEnv, checkUploadRate, formatWait, requireUser } from '../middleware'
+import { GuidePage, GuidesPage, KeysPage, LoginPage, WebhooksPage } from '../views/pages'
+import { uploadSchema } from './guides'
+import {
+  frameResponse,
+  guideEvents,
+  pdfResponse,
+  recordId,
+  removeGuide,
+  requireCompleted,
+  retryGuide,
+  startGuide,
+  transcriptFormat,
+  transcriptResponse,
+  videoResponse,
+  zipResponse,
+} from './shared'
 
 const app = new Hono<AppEnv>()
 
 // This app is mounted at '/', so its middleware is scoped to the UI's own
 // paths: a bare app.use() would also run for /api requests that fall through.
-const PROTECTED = ['/', '/guides', '/guides/*', '/keys', '/keys/*']
+const PROTECTED = ['/', '/guides', '/guides/*', '/keys', '/keys/*', '/webhooks', '/webhooks/*']
 
 // Forms post with the session cookie, so reject posts from other sites
 const sameOrigin = csrf({
@@ -32,6 +59,8 @@ const safeNext = (next: string | undefined) => (next?.startsWith('/') && !next.s
 
 // ------------------------------------------------------------------ sign in
 
+const logins = new RateLimiter(LOGIN_RATE_LIMIT, 60_000)
+
 app.get('/login', (c) => c.html(<LoginPage next={safeNext(c.req.query('next'))} />))
 
 app.post('/login', formLimit, async (c) => {
@@ -39,6 +68,15 @@ app.post('/login', formLimit, async (c) => {
   const email = typeof form.email === 'string' ? form.email.trim() : ''
   const password = typeof form.password === 'string' ? form.password : ''
   const next = safeNext(typeof form.next === 'string' ? form.next : undefined)
+
+  const wait = logins.hit(clientIp(c) ?? 'unknown')
+  if (wait > 0) {
+    c.header('Retry-After', String(wait))
+    c.status(429)
+    return c.html(
+      <LoginPage error={`Too many sign-in attempts. Try again in ${formatWait(wait)}.`} email={email} next={next} />
+    )
+  }
 
   if (email && password && (await signIn(c, email, password))) return c.redirect(next, 303)
   c.status(401)
@@ -61,51 +99,90 @@ async function findGuide(id: string, userId: string): Promise<Guide> {
 
 // ------------------------------------------------------------------ guides
 
-app.get('/', async (c) => {
-  const user = c.get('user')!
-  return c.html(<GuidesPage user={user} guides={await listGuides(user.id)} />)
-})
+const UI_PAGE_SIZE = 25
 
-app.post('/guides', uploadLimit, async (c) => {
+/** The guides page, with an optional error from a failed upload. */
+async function renderGuides(c: Context<AppEnv>, error?: string) {
   const user = c.get('user')!
-  const parsed = uploadSchema.safeParse(await c.req.parseBody())
-  let error: string
-  if (parsed.success) {
-    try {
-      const guide = await startGuide(user.id, parsed.data.video, parsed.data.interval)
-      void processGuide(guide, parsed.data.video)
-      return c.redirect(`/guides/${guide.id}`, 303)
-    } catch (err) {
-      if (!(err instanceof HTTPException)) throw err
-      error = err.message
-      c.status(err.status)
-    }
-  } else {
-    error = parsed.error.issues.map((i) => `${i.path.join('.') || 'form'}: ${i.message}`).join('; ')
-    c.status(400)
+  const search = (c.req.query('q') ?? '').trim().slice(0, 200)
+  const page = Math.max(1, Number.parseInt(c.req.query('page') ?? '1', 10) || 1)
+  const guides = await listGuides(user.id, { page, perPage: UI_PAGE_SIZE, search })
+  const positions = guides.items.some((g) => g.status === 'queued') ? await queuePositions() : new Map<string, number>()
+  const storage = STORAGE_QUOTA_BYTES > 0 ? { used: await storageUsed(user.id), quota: STORAGE_QUOTA_BYTES } : undefined
+  return c.html(
+    <GuidesPage user={user} guides={guides} search={search} queuePositions={positions} storage={storage} error={error} />
+  )
+}
+
+/** Show an HTTPException's message on `render`'s page instead of an error page. */
+async function showingErrors(c: Context<AppEnv>, action: () => Promise<Response>, render: (error: string) => Promise<Response>) {
+  try {
+    return await action()
+  } catch (err) {
+    if (!(err instanceof HTTPException)) throw err
+    // Headers already set, such as Retry-After, stay on the response
+    c.status(err.status as ContentfulStatusCode)
+    return render(err.message)
   }
-  return c.html(<GuidesPage user={user} guides={await listGuides(user.id)} error={error} />)
-})
+}
 
-app.get('/guides/:id', async (c) => {
-  const user = c.get('user')!
-  return c.html(<GuidePage user={user} guide={await findGuide(c.req.param('id'), user.id)} />)
-})
+app.get('/', (c) => renderGuides(c))
 
-app.get('/guides/:id/pdf', async (c) => {
+app.post('/guides', uploadLimit, (c) =>
+  showingErrors(
+    c,
+    async () => {
+      checkUploadRate(c)
+      const parsed = uploadSchema.safeParse(await c.req.parseBody())
+      if (!parsed.success) {
+        const message = parsed.error.issues.map((i) => `${i.path.join('.') || 'form'}: ${i.message}`).join('; ')
+        throw new HTTPException(400, { message })
+      }
+      const guide = await startGuide(c.get('userId'), parsed.data.video, parsed.data.interval)
+      return c.redirect(`/guides/${guide.id}`, 303)
+    },
+    (error) => renderGuides(c, error)
+  )
+)
+
+/** The guide page, with this user's share links. */
+async function renderGuide(c: Context<AppEnv>, guide: Guide, extra: { newShareUrl?: string; error?: string } = {}) {
+  const origin = publicOrigin(c)
+  const links = guide.status === 'completed' ? await listShareLinks(guide.id, { activeOnly: true }) : []
+  return c.html(
+    <GuidePage
+      user={c.get('user')!}
+      guide={guide}
+      base={`/guides/${guide.id}`}
+      queuePosition={await queuePosition(guide)}
+      shareLinks={links.map((link) => ({ link, url: shareUrl(origin, link) }))}
+      {...extra}
+    />
+  )
+}
+
+app.get('/guides/:id', async (c) => renderGuide(c, await findGuide(c.req.param('id'), c.get('userId'))))
+
+app.get('/guides/:id/events', async (c) => guideEvents(c, await findGuide(c.req.param('id'), c.get('userId'))))
+
+app.post('/guides/:id/retry', async (c) => {
   const guide = await findGuide(c.req.param('id'), c.get('userId'))
-  if (guide.status !== 'completed' || !guide.pdf) throw new HTTPException(409, { message: 'PDF not available yet' })
-  return serveGuideFile(guide, guide.pdf, {
-    downloadName: `${guide.videoName}.pdf`,
-    disposition: c.req.query('download') === 'true' ? 'attachment' : 'inline',
-  })
+  return showingErrors(
+    c,
+    async () => {
+      checkUploadRate(c)
+      await retryGuide(guide)
+      return c.redirect(`/guides/${guide.id}`, 303)
+    },
+    (error) => renderGuide(c, guide, { error })
+  )
 })
 
-app.get('/guides/:id/zip', async (c) => {
-  const guide = await findGuide(c.req.param('id'), c.get('userId'))
-  if (guide.status !== 'completed') throw new HTTPException(409, { message: 'The zip is available once the guide is finished' })
-  return guideZipResponse(guide)
-})
+app.get('/guides/:id/pdf', async (c) =>
+  pdfResponse(await findGuide(c.req.param('id'), c.get('userId')), c.req.query('download') === 'true')
+)
+
+app.get('/guides/:id/zip', async (c) => zipResponse(await findGuide(c.req.param('id'), c.get('userId'))))
 
 app.get('/guides/:id/transcript/:format', async (c) => {
   const guide = await findGuide(c.req.param('id'), c.get('userId'))
@@ -114,24 +191,42 @@ app.get('/guides/:id/transcript/:format', async (c) => {
   return transcriptResponse(guide, format.data)
 })
 
-app.get('/guides/:id/video', async (c) => {
-  const guide = await findGuide(c.req.param('id'), c.get('userId'))
-  if (!guide.video) throw new HTTPException(404, { message: 'Video not found' })
-  return serveGuideFile(guide, guide.video, { disposition: 'attachment', range: c.req.header('Range') })
-})
+app.get('/guides/:id/video', async (c) =>
+  videoResponse(await findGuide(c.req.param('id'), c.get('userId')), c.req.header('Range'))
+)
 
-app.get('/guides/:id/frames/:index', async (c) => {
-  const guide = await findGuide(c.req.param('id'), c.get('userId'))
-  const name = guide.frames[Number(c.req.param('index')) - 1]
-  if (!name) throw new HTTPException(404, { message: 'Screenshot not found' })
-  return serveGuideFile(guide, name, { thumb: c.req.query('thumb') === 'true' ? '480x0' : undefined })
-})
+app.get('/guides/:id/frames/:index', async (c) =>
+  frameResponse(await findGuide(c.req.param('id'), c.get('userId')), c.req.param('index'), c.req.query('thumb') === 'true')
+)
 
 app.post('/guides/:id/delete', async (c) => {
-  const guide = await findGuide(c.req.param('id'), c.get('userId'))
-  if (isRunning(guide)) throw new HTTPException(409, { message: 'Guide is still processing' })
-  await deleteGuide(guide.id)
+  await removeGuide(await findGuide(c.req.param('id'), c.get('userId')))
   return c.redirect('/', 303)
+})
+
+// ------------------------------------------------------------------ share links
+
+const expiryDays = z.coerce
+  .number()
+  .int()
+  .refine((d) => (SHARE_EXPIRY_DAYS as readonly number[]).includes(d))
+  .catch(7)
+
+app.post('/guides/:id/share', async (c) => {
+  const guide = requireCompleted(await findGuide(c.req.param('id'), c.get('userId')), 'sharing is')
+  const link = await createShareLink(guide, expiryDays.parse((await c.req.parseBody()).expiresInDays))
+  // Rendered directly (no redirect), so the new link is shown at the top
+  c.status(201)
+  return renderGuide(c, guide, { newShareUrl: shareUrl(publicOrigin(c), link) })
+})
+
+app.post('/guides/:id/share/:linkId/revoke', async (c) => {
+  const guide = await findGuide(c.req.param('id'), c.get('userId'))
+  const linkId = c.req.param('linkId')
+  if (!recordId.safeParse(linkId).success || !(await revokeShareLink(guide.id, linkId))) {
+    throw new HTTPException(404, { message: 'Share link not found or already revoked' })
+  }
+  return c.redirect(`/guides/${guide.id}#share`, 303)
 })
 
 // ------------------------------------------------------------------ API keys
@@ -143,7 +238,7 @@ app.get('/keys', async (c) => {
 
 const keyName = z.string().trim().min(1, 'Enter a name').max(100, 'The name is too long (100 characters at most)')
 
-app.post('/keys', async (c) => {
+app.post('/keys', formLimit, async (c) => {
   const user = c.get('user')!
   const parsed = keyName.safeParse((await c.req.parseBody()).name)
   if (!parsed.success) {
@@ -167,6 +262,46 @@ app.post('/keys/:id/revoke', async (c) => {
     throw new HTTPException(404, { message: 'API key not found or already revoked' })
   }
   return c.redirect('/keys', 303)
+})
+
+// ------------------------------------------------------------------ webhooks
+
+async function renderWebhooks(c: Context<AppEnv>, notice?: { kind: 'error' | 'success'; text: string }) {
+  const user = c.get('user')!
+  c.header('Cache-Control', 'no-store')
+  return c.html(
+    <WebhooksPage user={user} settings={await getWebhookSettings(user.id)} allowPrivate={ALLOW_PRIVATE} notice={notice} />
+  )
+}
+
+app.get('/webhooks', (c) => renderWebhooks(c))
+
+app.post('/webhooks', formLimit, async (c) => {
+  const raw = (await c.req.parseBody()).url
+  const url = typeof raw === 'string' ? raw.trim() : ''
+  const problem = url ? webhookUrlProblem(url) : null
+  if (problem) {
+    c.status(400)
+    return renderWebhooks(c, { kind: 'error', text: problem })
+  }
+  await saveWebhookUrl(c.get('userId'), url)
+  return renderWebhooks(c, { kind: 'success', text: url ? 'Webhook saved.' : 'Default webhook turned off.' })
+})
+
+app.post('/webhooks/secret', async (c) => {
+  await regenerateWebhookSecret(c.get('userId'))
+  return renderWebhooks(c, { kind: 'success', text: 'New secret made. Update your receivers to use it.' })
+})
+
+app.post('/webhooks/test', async (c) => {
+  const problem = await sendTestWebhook(c.get('userId'))
+  if (problem) c.status(502)
+  return renderWebhooks(
+    c,
+    problem
+      ? { kind: 'error', text: `The test event could not be delivered: ${problem}` }
+      : { kind: 'success', text: 'Test event delivered.' }
+  )
 })
 
 export default app

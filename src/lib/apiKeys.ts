@@ -15,6 +15,8 @@ export interface ApiKey extends RecordModel {
 }
 
 const KEY_PREFIX = 'v2i_'
+/** lastUsedAt is accurate to this much, to avoid a database write on every request. */
+const LAST_USED_RESOLUTION_MS = 60_000
 const keys = () => pb.collection<ApiKey>('api_keys')
 
 export function hashKey(key: string): string {
@@ -45,10 +47,13 @@ export async function verifyApiKey(key: string): Promise<ApiKey | null> {
     if (isNotFound(err)) return null
     throw err
   }
-  // Not awaited: a failed timestamp update shouldn't fail the request
-  keys()
-    .update(apiKey.id, { lastUsedAt: new Date().toISOString() })
-    .catch((err) => console.error('Failed to update lastUsedAt', err))
+  // At most one write a minute per key; not awaited, so a failed update doesn't fail the request
+  const last = apiKey.lastUsedAt ? new Date(apiKey.lastUsedAt.replace(' ', 'T')).getTime() : 0
+  if (Date.now() - last > LAST_USED_RESOLUTION_MS) {
+    keys()
+      .update(apiKey.id, { lastUsedAt: new Date().toISOString() })
+      .catch((err) => console.error('Failed to update lastUsedAt', err))
+  }
   return apiKey
 }
 

@@ -1,9 +1,11 @@
 import type { FC } from 'hono/jsx'
 import type { ApiKey } from '../lib/apiKeys'
-import { type Guide, isRunning } from '../lib/guides'
-import { MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, UPLOAD_TOO_LARGE } from '../lib/limits'
-import { formatTimestamp, segmentsByFrame } from '../lib/transcribe'
+import { type Guide, type GuidePage as GuideList, isRunning } from '../lib/guides'
+import { formatBytes, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, UPLOAD_TOO_LARGE } from '../lib/limits'
 import type { User } from '../lib/session'
+import { isActive, SHARE_EXPIRY_DAYS, type ShareLink } from '../lib/shareLinks'
+import { formatTimestamp, segmentsByFrame } from '../lib/transcribe'
+import type { WebhookSettings } from '../lib/webhooks'
 import { formatDate, Layout, Notice, StatusBadge } from './layout'
 
 // ------------------------------------------------------------------ sign in
@@ -34,98 +36,219 @@ export const LoginPage: FC<{ error?: string; email?: string; next?: string }> = 
 
 // ------------------------------------------------------------------ guides
 
-export const GuidesPage: FC<{ user: User; guides: Guide[]; error?: string }> = ({ user, guides, error }) => (
-  <Layout title="Guides" user={user} section="guides" refresh={guides.some(isRunning) ? 5 : undefined}>
-    <h1>Guides</h1>
-    {error ? <Notice kind="error">{error}</Notice> : null}
+/** "Queued: 2 guides ahead", "Extracting screenshots: 40 of 120"... */
+export function progressText(guide: Guide, queuePosition: number | null): string {
+  if (guide.status === 'queued') {
+    if (!queuePosition || queuePosition <= 1) return 'Queued: next to be processed'
+    const ahead = queuePosition - 1
+    return `Queued: ${ahead} ${ahead === 1 ? 'guide' : 'guides'} ahead`
+  }
+  const p = guide.progress
+  if (!p) return 'Processing'
+  return p.total > 0 ? `${p.step}: ${p.done} of ${p.total}` : p.step
+}
 
-    <section class="panel">
-      <h2>Upload a screen recording</h2>
-      <form method="post" action="/guides" enctype="multipart/form-data" class="row">
-        <label>
-          Video
-          <input
-            type="file"
-            name="video"
-            accept="video/*"
-            required
-            // Say so before the upload starts; the server checks again
-            onchange={`this.setCustomValidity(this.files[0]?.size > ${MAX_UPLOAD_BYTES} ? ${JSON.stringify(UPLOAD_TOO_LARGE)} : ''); this.reportValidity()`}
-          />
-        </label>
-        <label>
-          Seconds between screenshots
-          <input type="number" name="interval" value="2" min="0.1" max="3600" step="0.1" required />
-        </label>
-        <button class="primary" type="submit">Upload</button>
-      </form>
-      <p class="muted" style="margin:12px 0 0">
-        A screenshot is taken every few seconds and the screenshots are combined into one PDF.
-        Videos can be up to {MAX_UPLOAD_MB} MB.
-      </p>
-    </section>
+function formatDuration(seconds: number): string {
+  return seconds > 0 ? formatTimestamp(Math.round(seconds)) : '—'
+}
 
-    <section class="panel">
-      <h2>Your guides</h2>
-      {guides.length === 0 ? (
-        <p class="muted">No guides yet. Upload a recording to make one.</p>
-      ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Status</th>
-              <th>Screenshots</th>
-              <th>Created</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {guides.map((g) => (
-              <tr>
-                <td>
-                  <a href={`/guides/${g.id}`}>{g.videoName}</a>
-                </td>
-                <td>
-                  <StatusBadge status={g.status} />
-                </td>
-                <td class="num">{g.status === 'completed' ? g.frameCount : '—'}</td>
-                <td class="muted">{formatDate(g.created)}</td>
-                <td>
-                  <div class="actions">
-                    {g.status === 'completed' ? (
-                      <>
-                        <a class="button" href={`/guides/${g.id}/zip`} title="PDF, screenshots and transcript">Download zip</a>
-                        <a class="button" href={`/guides/${g.id}/pdf?download=true`}>PDF</a>
-                      </>
-                    ) : null}
-                    <a class="button" href={`/guides/${g.id}`}>Open</a>
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-    </section>
-  </Layout>
-)
-
-export const GuidePage: FC<{ user: User; guide: Guide }> = ({ user, guide }) => {
-  const running = isRunning(guide)
-  const base = `/guides/${guide.id}`
+export const GuidesPage: FC<{
+  user: User
+  guides: GuideList
+  search: string
+  queuePositions: Map<string, number>
+  storage?: { used: number; quota: number }
+  error?: string
+}> = ({ user, guides, search, queuePositions, storage, error }) => {
+  const pageLink = (page: number) => {
+    const params = new URLSearchParams()
+    if (search) params.set('q', search)
+    if (page > 1) params.set('page', String(page))
+    const query = params.toString()
+    return query ? `/?${query}` : '/'
+  }
   return (
-    <Layout title={guide.videoName} user={user} section="guides" refresh={running ? 3 : undefined}>
-      <p>
-        <a href="/">← All guides</a>
-      </p>
+    <Layout title="Guides" user={user} section="guides" refresh={guides.items.some(isRunning) ? 5 : undefined}>
+      <h1>Guides</h1>
+      {error ? <Notice kind="error">{error}</Notice> : null}
+
+      <section class="panel">
+        <h2>Upload a screen recording</h2>
+        <form method="post" action="/guides" enctype="multipart/form-data" class="row">
+          <label>
+            Video
+            <input
+              type="file"
+              name="video"
+              accept="video/*"
+              required
+              // Say so before the upload starts; the server checks again
+              onchange={`this.setCustomValidity(this.files[0]?.size > ${MAX_UPLOAD_BYTES} ? ${JSON.stringify(UPLOAD_TOO_LARGE)} : ''); this.reportValidity()`}
+            />
+          </label>
+          <label>
+            Seconds between screenshots
+            <input type="number" name="interval" value="2" min="0.1" max="3600" step="0.1" required />
+          </label>
+          <button class="primary" type="submit">Upload</button>
+        </form>
+        <p class="muted" style="margin:12px 0 0">
+          A screenshot is taken every few seconds and the screenshots are combined into one PDF.
+          Videos can be up to {MAX_UPLOAD_MB} MB.
+          {storage ? ` You are using ${formatBytes(storage.used)} of your ${formatBytes(storage.quota)} of storage.` : ''}
+        </p>
+      </section>
+
+      <section class="panel">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px">
+          <h2 style="margin:0">Your guides</h2>
+          <form method="get" action="/" class="row" role="search">
+            <input type="search" name="q" value={search} placeholder="Search by name" aria-label="Search by name" />
+            <button type="submit">Search</button>
+            {search ? <a href="/" class="small">Clear</a> : null}
+          </form>
+        </div>
+        {guides.items.length === 0 ? (
+          <p class="muted">{search ? `No guides match “${search}”.` : 'No guides yet. Upload a recording to make one.'}</p>
+        ) : (
+          <>
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Status</th>
+                  <th>Length</th>
+                  <th>Screenshots</th>
+                  <th>Created</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {guides.items.map((g) => (
+                  <tr>
+                    <td>
+                      <a href={`/guides/${g.id}`}>{g.videoName}</a>
+                    </td>
+                    <td>
+                      <StatusBadge status={g.status} />
+                      {isRunning(g) ? (
+                        <div class="muted small">{progressText(g, queuePositions.get(g.id) ?? null)}</div>
+                      ) : null}
+                    </td>
+                    <td class="num">{formatDuration(g.durationSeconds)}</td>
+                    <td class="num">{g.status === 'completed' ? g.frameCount : '—'}</td>
+                    <td class="muted">{formatDate(g.created)}</td>
+                    <td>
+                      <div class="actions">
+                        {g.status === 'completed' ? (
+                          <>
+                            <a class="button" href={`/guides/${g.id}/zip`} title="PDF, screenshots and transcript">Download zip</a>
+                            <a class="button" href={`/guides/${g.id}/pdf?download=true`}>PDF</a>
+                          </>
+                        ) : null}
+                        <a class="button" href={`/guides/${g.id}`}>Open</a>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {guides.totalPages > 1 ? (
+              <nav class="pager" aria-label="Pages">
+                {guides.page > 1 ? <a href={pageLink(guides.page - 1)}>← Newer</a> : null}
+                <span class="muted">
+                  Page {guides.page} of {guides.totalPages} · {guides.totalItems} guides
+                </span>
+                {guides.page < guides.totalPages ? <a href={pageLink(guides.page + 1)}>Older →</a> : null}
+              </nav>
+            ) : null}
+          </>
+        )}
+      </section>
+    </Layout>
+  )
+}
+
+/** Updates the progress text and bar from the guide's event stream, and reloads the page when it finishes. */
+const liveProgressScript = `
+(() => {
+  const text = document.getElementById('progress-text');
+  const bar = document.getElementById('progress-bar');
+  const events = new EventSource(location.pathname.replace(/\\/$/, '') + '/events');
+  events.addEventListener('update', (e) => {
+    const g = JSON.parse(e.data);
+    if (g.status === 'completed' || g.status === 'failed') {
+      events.close();
+      location.reload();
+      return;
+    }
+    if (g.status === 'queued') {
+      const ahead = (g.queuePosition || 1) - 1;
+      text.textContent = ahead > 0 ? 'Queued: ' + ahead + (ahead === 1 ? ' guide' : ' guides') + ' ahead' : 'Queued: next to be processed';
+      bar.removeAttribute('value');
+      return;
+    }
+    const p = g.progress;
+    text.textContent = !p ? 'Processing' : p.total > 0 ? p.step + ': ' + p.done + ' of ' + p.total : p.step;
+    if (p && p.total > 0) { bar.max = p.total; bar.value = p.done; } else { bar.removeAttribute('value'); }
+  });
+})();
+`
+
+/**
+ * One guide. Owners get the actions (delete, retry, share, video); visitors
+ * with a share link (`shared`) get a read-only page whose files are under
+ * `base` (/s/<token>).
+ */
+export const GuidePage: FC<{
+  user?: User
+  guide: Guide
+  /** Where the guide's files are: /guides/<id>, or /s/<token> on a share page. */
+  base: string
+  shared?: boolean
+  queuePosition?: number | null
+  shareLinks?: { link: ShareLink; url: string }[]
+  /** A share link just created, to show at the top. */
+  newShareUrl?: string
+  error?: string
+}> = ({ user, guide, base, shared, queuePosition = null, shareLinks = [], newShareUrl, error }) => {
+  const running = isRunning(guide)
+  const p = guide.progress
+  return (
+    <Layout
+      title={guide.videoName}
+      user={shared ? undefined : user}
+      section="guides"
+      noscriptRefresh={running ? 5 : undefined}
+      noindex={shared}
+    >
+      {shared ? (
+        <p class="shared-banner">A process guide shared with you · video-2-image</p>
+      ) : (
+        <p>
+          <a href="/">← All guides</a>
+        </p>
+      )}
       <h1>{guide.videoName}</h1>
+      {error ? <Notice kind="error">{error}</Notice> : null}
+      {newShareUrl ? (
+        <Notice kind="success">
+          <strong>Share link created.</strong> Anyone with this link can view the guide and download the PDF and zip:
+          <code class="key">{newShareUrl}</code>
+        </Notice>
+      ) : null}
 
       <section class="panel">
         <div class="meta">
+          {shared ? null : (
+            <div>
+              <span>Status</span>
+              <StatusBadge status={guide.status} />
+            </div>
+          )}
           <div>
-            <span>Status</span>
-            <StatusBadge status={guide.status} />
+            <span>Length</span>
+            {formatDuration(guide.durationSeconds)}
           </div>
           <div>
             <span>Screenshot every</span>
@@ -143,15 +266,35 @@ export const GuidePage: FC<{ user: User; guide: Guide }> = ({ user, guide }) => 
             <span>Created</span>
             {formatDate(guide.created)}
           </div>
+          {!shared && guide.sizeBytes ? (
+            <div>
+              <span>Storage</span>
+              {formatBytes(guide.sizeBytes)}
+            </div>
+          ) : null}
         </div>
 
         {running ? (
-          <p class="muted">Taking screenshots, building the PDF and transcribing the audio… this page refreshes on its own.</p>
+          <div class="progress" aria-live="polite">
+            <span id="progress-text">{progressText(guide, queuePosition)}</span>
+            {p && p.total > 0 && guide.status === 'processing' ? (
+              <progress id="progress-bar" max={p.total} value={p.done} />
+            ) : (
+              <progress id="progress-bar" />
+            )}
+            <script dangerouslySetInnerHTML={{ __html: liveProgressScript }} />
+          </div>
         ) : null}
         {guide.status === 'failed' ? (
           <Notice kind="error">
             <strong>{guide.errorMessage || 'Processing failed'}</strong>
             {guide.errorDetails ? <pre>{guide.errorDetails}</pre> : null}
+            {guide.video ? 'The video is still stored, so you can try again without uploading it.' : null}
+          </Notice>
+        ) : null}
+        {!shared && guide.webhookStatus === 'failed' ? (
+          <Notice kind="error">
+            The webhook could not be delivered{guide.callbackUrl ? ` to ${guide.callbackUrl}` : ''}: {guide.webhookError}
           </Notice>
         ) : null}
 
@@ -165,13 +308,18 @@ export const GuidePage: FC<{ user: User; guide: Guide }> = ({ user, guide }) => 
               <a class="button" href={`${base}/pdf`} target="_blank">View PDF</a>
             </>
           ) : null}
-          {guide.video ? <a class="button" href={`${base}/video`}>Download video</a> : null}
-          {running ? null : (
+          {!shared && guide.video ? <a class="button" href={`${base}/video`}>Download video</a> : null}
+          {!shared && guide.status === 'failed' && guide.video ? (
+            <form class="inline" method="post" action={`${base}/retry`}>
+              <button class="primary" type="submit">Retry</button>
+            </form>
+          ) : null}
+          {shared || running ? null : (
             <form
               class="inline"
               method="post"
               action={`${base}/delete`}
-              onsubmit="return confirm('Delete this guide and all its files?')"
+              onsubmit="return confirm('Delete this guide, all its files and its share links?')"
             >
               <button class="danger" type="submit">Delete</button>
             </form>
@@ -179,7 +327,9 @@ export const GuidePage: FC<{ user: User; guide: Guide }> = ({ user, guide }) => 
         </div>
       </section>
 
-      {running ? null : <TranscriptPanel guide={guide} />}
+      {!shared && guide.status === 'completed' ? <SharePanel guide={guide} links={shareLinks} /> : null}
+
+      {running ? null : <TranscriptPanel guide={guide} base={base} />}
 
       {guide.frames.length > 0 ? (
         <section class="panel">
@@ -206,6 +356,72 @@ export const GuidePage: FC<{ user: User; guide: Guide }> = ({ user, guide }) => 
   )
 }
 
+function expiryLabel(days: number): string {
+  if (days === 0) return 'Never'
+  return days === 1 ? '1 day' : `${days} days`
+}
+
+const SharePanel: FC<{ guide: Guide; links: { link: ShareLink; url: string }[] }> = ({ guide, links }) => {
+  const active = links.filter(({ link }) => isActive(link))
+  return (
+    <section class="panel" id="share">
+      <h2>Share</h2>
+      <form method="post" action={`/guides/${guide.id}/share`} class="row">
+        <label>
+          Link expires after
+          <select name="expiresInDays">
+            {SHARE_EXPIRY_DAYS.map((d) => (
+              <option value={String(d)} selected={d === 7}>
+                {expiryLabel(d)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="submit">Create share link</button>
+      </form>
+      <p class="muted" style="margin:12px 0 0">
+        Anyone with a link can view the screenshots and transcript and download the PDF and zip, without signing in.
+        They can't see the original video.
+      </p>
+      {active.length > 0 ? (
+        <table style="margin-top:14px">
+          <thead>
+            <tr>
+              <th>Link</th>
+              <th>Expires</th>
+              <th>Last viewed</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {active.map(({ link, url }) => (
+              <tr>
+                <td>
+                  <code style="user-select:all;word-break:break-all">{url}</code>
+                </td>
+                <td class="muted">{link.expiresAt ? formatDate(link.expiresAt) : 'never'}</td>
+                <td class="muted">{link.lastViewedAt ? formatDate(link.lastViewedAt) : 'never'}</td>
+                <td>
+                  <div class="actions">
+                    <form
+                      class="inline"
+                      method="post"
+                      action={`/guides/${guide.id}/share/${link.id}/revoke`}
+                      onsubmit="return confirm('Revoke this link? It stops working immediately.')"
+                    >
+                      <button class="danger" type="submit">Revoke</button>
+                    </form>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+    </section>
+  )
+}
+
 function transcriptLabel(guide: Guide): string {
   switch (guide.transcriptStatus) {
     case 'completed':
@@ -219,8 +435,7 @@ function transcriptLabel(guide: Guide): string {
   }
 }
 
-const TranscriptPanel: FC<{ guide: Guide }> = ({ guide }) => {
-  const base = `/guides/${guide.id}`
+const TranscriptPanel: FC<{ guide: Guide; base: string }> = ({ guide, base }) => {
   const segments = guide.transcriptSegments ?? []
   let body
   switch (guide.transcriptStatus) {
@@ -264,6 +479,7 @@ const TranscriptPanel: FC<{ guide: Guide }> = ({ guide }) => {
       )
       break
     default:
+      if (guide.status === 'failed') return null
       body = <p class="muted">This guide was made before transcription was added, so it has no transcript.</p>
   }
   return (
@@ -361,6 +577,77 @@ export const KeysPage: FC<{
           </tbody>
         </table>
       )}
+    </section>
+  </Layout>
+)
+
+// ------------------------------------------------------------------ webhooks
+
+const verifyExample = `import { createHmac, timingSafeEqual } from 'node:crypto'
+
+// rawBody: the request body exactly as received, before parsing the JSON
+function verify(rawBody, headers, secret) {
+  const timestamp = headers['x-webhook-timestamp']
+  const expected = 'sha256=' + createHmac('sha256', secret).update(\`\${timestamp}.\${rawBody}\`).digest('hex')
+  const given = headers['x-webhook-signature'] ?? ''
+  const fresh = Math.abs(Date.now() / 1000 - Number(timestamp)) < 300 // reject replays older than 5 minutes
+  return fresh && given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected))
+}`
+
+export const WebhooksPage: FC<{
+  user: User
+  settings: WebhookSettings | null
+  allowPrivate: boolean
+  notice?: { kind: 'error' | 'success'; text: string }
+}> = ({ user, settings, allowPrivate, notice }) => (
+  <Layout title="Webhooks" user={user} section="webhooks">
+    <h1>Webhooks</h1>
+    {notice ? <Notice kind={notice.kind}>{notice.text}</Notice> : null}
+
+    <section class="panel">
+      <h2>Default webhook</h2>
+      <form method="post" action="/webhooks" class="row">
+        <label>
+          URL
+          <input type="url" name="url" value={settings?.url ?? ''} placeholder="https://example.com/hooks/video-2-image" maxlength={2000} />
+        </label>
+        <button class="primary" type="submit">Save</button>
+      </form>
+      <form method="post" action="/webhooks/test" class="row" style="margin-top:10px">
+        <button type="submit" disabled={!settings?.url}>Send a test event</button>
+      </form>
+      <p class="muted" style="margin:12px 0 0">
+        When one of your guides is completed or fails, the server sends it as JSON in a POST request to this URL.
+        An API upload can send its own <code>callbackUrl</code> instead. Failed deliveries are retried after 10 seconds,
+        1 minute and 5 minutes. Leave the URL empty to turn the default webhook off.
+        {allowPrivate ? null : ' Only public addresses are allowed: not localhost or private networks.'}
+      </p>
+    </section>
+
+    <section class="panel">
+      <h2>Signing secret</h2>
+      {settings ? (
+        <>
+          <code class="key">{settings.secret}</code>
+          <form
+            class="inline"
+            method="post"
+            action="/webhooks/secret"
+            onsubmit="return confirm('Make a new secret? Receivers checking the old one will reject webhooks until they are updated.')"
+          >
+            <button type="submit">Make a new secret</button>
+          </form>
+        </>
+      ) : (
+        <p class="muted">A secret is made when you save a URL, or when an API upload first uses <code>callbackUrl</code>.</p>
+      )}
+      <p class="muted" style="margin:12px 0 8px">
+        Every request has these headers: <code>X-Webhook-Event</code> (<code>guide.completed</code>,{' '}
+        <code>guide.failed</code> or <code>ping</code>), <code>X-Webhook-Id</code> (the same on every retry),{' '}
+        <code>X-Webhook-Timestamp</code> and <code>X-Webhook-Signature</code>. To check that a request came from this
+        server, compute the signature yourself and compare:
+      </p>
+      <pre>{verifyExample}</pre>
     </section>
   </Layout>
 )

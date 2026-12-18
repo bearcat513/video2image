@@ -31,6 +31,16 @@ services:
       # Transcription (whisper.cpp): CPU threads (default all) and spoken language (default en)
       WHISPER_THREADS: ${WHISPER_THREADS:-}
       WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-}
+      # Behind a reverse proxy: true (or the number of proxies), to log the client's IP
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      # Limits (see README → Configuration); empty = the defaults
+      MAX_CONCURRENT_GUIDES: ${MAX_CONCURRENT_GUIDES:-}
+      MAX_FRAMES: ${MAX_FRAMES:-}
+      LOGIN_RATE_LIMIT: ${LOGIN_RATE_LIMIT:-}
+      UPLOAD_RATE_LIMIT: ${UPLOAD_RATE_LIMIT:-}
+      STORAGE_QUOTA_MB: ${STORAGE_QUOTA_MB:-}
+      REQUEST_LOG_DAYS: ${REQUEST_LOG_DAYS:-}
+      WEBHOOK_ALLOW_PRIVATE: ${WEBHOOK_ALLOW_PRIVATE:-}
     depends_on:
       pocketbase:
         condition: service_healthy

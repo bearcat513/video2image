@@ -28,9 +28,9 @@ FROM oven/bun:1-alpine
 WORKDIR /app
 
 # ffmpeg extracts the screenshots and the audio; ImageMagick 7 (`magick`)
-# builds the PDF; libstdc++ and libgomp are whisper-cli's runtime libraries.
-# curl is used by the health check.
-RUN apk add --no-cache ffmpeg imagemagick imagemagick-pdf curl libstdc++ libgomp
+# builds the PDF in parts, which qpdf joins; libstdc++ and libgomp are
+# whisper-cli's runtime libraries. curl is used by the health check.
+RUN apk add --no-cache ffmpeg imagemagick imagemagick-pdf qpdf curl libstdc++ libgomp
 
 COPY --from=whisper /src/build/bin/whisper-cli /usr/local/bin/whisper-cli
 

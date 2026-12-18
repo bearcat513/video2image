@@ -64,3 +64,9 @@ export async function serveGuideFile(guide: Guide, filename: string, opts: Serve
   }
   return new Response(upstream.body, { status: upstream.status, headers })
 }
+
+/** A stored file's size in bytes, from a HEAD request; 0 if storage doesn't say. */
+export async function storedFileSize(guide: Guide, filename: string): Promise<number> {
+  const res = await fetch(pb.files.getURL(guide, filename, { token: await getFileToken() }), { method: 'HEAD' })
+  return res.ok ? Number(res.headers.get('content-length')) || 0 : 0
+}

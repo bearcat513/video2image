@@ -1,6 +1,10 @@
+import type { Context } from 'hono'
 import { createMiddleware } from 'hono/factory'
 import { HTTPException } from 'hono/http-exception'
 import { type ApiKey, verifyApiKey } from './lib/apiKeys'
+import { clientIp } from './lib/clientIp'
+import { UPLOAD_RATE_LIMIT } from './lib/limits'
+import { RateLimiter } from './lib/rateLimit'
 import { logRequest } from './lib/requestLog'
 import { currentUser, type User } from './lib/session'
 
@@ -69,12 +73,40 @@ export const trackRequests = createMiddleware<AppEnv>(async (c, next) => {
       durationMs: Math.round((performance.now() - start) * 100) / 100,
       apiKeyId: c.get('apiKey')?.id ?? null,
       userId: c.get('userId') ?? null,
-      ip:
-        c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ??
-        (c.env as { requestIP?: (r: Request) => { address: string } | null } | undefined)
-          ?.requestIP?.(c.req.raw)?.address ??
-        null,
+      ip: clientIp(c),
       userAgent: c.req.header('User-Agent') ?? null,
     })
   }
 })
+
+const uploads = new RateLimiter(UPLOAD_RATE_LIMIT, 60 * 60_000)
+
+/**
+ * Count an upload or retry against UPLOAD_RATE_LIMIT per user per hour.
+ * Throws a 429 (with Retry-After) when the user is over it.
+ */
+export function checkUploadRate(c: Context<AppEnv>): void {
+  const wait = uploads.hit(c.get('userId'))
+  if (wait > 0) {
+    c.header('Retry-After', String(wait))
+    throw new HTTPException(429, {
+      message: `Too many uploads: at most ${UPLOAD_RATE_LIMIT} an hour. Try again in ${formatWait(wait)}.`,
+    })
+  }
+}
+
+/**
+ * checkUploadRate() for POST requests. Use it after the API key check and
+ * before the body is read, so a rejected upload isn't received first.
+ */
+export const limitUploads = createMiddleware<AppEnv>(async (c, next) => {
+  if (c.req.method === 'POST') checkUploadRate(c)
+  await next()
+})
+
+/** 75 → "2 minutes" */
+export function formatWait(seconds: number): string {
+  if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`
+  const minutes = Math.ceil(seconds / 60)
+  return `${minutes} minute${minutes === 1 ? '' : 's'}`
+}

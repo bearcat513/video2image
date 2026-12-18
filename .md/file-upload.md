@@ -1,6 +1,10 @@
 # Direct uploads and a processing queue
 
-**Status: proposal, not implemented.**
+**Status:** the queue (part 2) is implemented: see `src/lib/queue.ts` and the
+README's *How it works*. So are three memory fixes from the table below:
+building the PDF in chunks joined with qpdf, sending files to PocketBase from
+disk, and transcribing after the PDF instead of at the same time. Direct uploads
+(part 1) are still a proposal.
 
 Today every video passes through the app, which holds it in memory, and
 processing starts the moment an upload arrives. This plan changes both:

@@ -1,6 +1,6 @@
 // Wrappers around the ffmpeg / ImageMagick steps from video-2-image.sh.
 
-import { readdir } from 'node:fs/promises'
+import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 
 /** A command that failed. `message` is meant for users; `stderr` has the tool's own output. */
@@ -140,12 +140,15 @@ export function missingDependencies(): string[] {
 
 /**
  * Step 2: extract one PNG every `intervalSeconds` seconds into `framesDir`.
+ * With `maxFrames`, ffmpeg stops after one more than that, so the caller can
+ * tell the limit was passed without extracting the whole video.
  * Returns the sorted frame file names.
  */
 export async function extractFrames(
   videoPath: string,
   framesDir: string,
-  intervalSeconds: number
+  intervalSeconds: number,
+  maxFrames = 0
 ): Promise<string[]> {
   await run(
     [
@@ -160,6 +163,7 @@ export async function extractFrames(
       `fps=1/${intervalSeconds}`,
       '-fps_mode',
       'vfr',
+      ...(maxFrames > 0 ? ['-frames:v', String(maxFrames + 1)] : []),
       join(framesDir, 'frame_%04d.png'),
     ],
     { step: 'Extracting screenshots' }
@@ -167,24 +171,101 @@ export async function extractFrames(
   return listFrames(framesDir)
 }
 
+/** How many screenshots go into each part of the PDF. About 24 MB of memory each for 1080p. */
+const PDF_CHUNK = 20
+
+/** Whether qpdf is installed, to join the parts of a PDF. Without it, the PDF is built in one go. */
+export const hasQpdf = () => Bun.which('qpdf') !== null
+
 /**
  * Step 3: combine the PNG frames into a single PDF. ImageMagick's disk cache
  * goes in `tempDir`, so it is removed with the guide's work folder.
+ *
+ * ImageMagick holds every image of one call in memory, so the frames are
+ * turned into PDFs of PDF_CHUNK pages each, which qpdf then joins without
+ * re-rendering them. `onProgress` gets the number of frames done so far.
  */
 export async function framesToPdf(
   framesDir: string,
   frames: string[],
   pdfPath: string,
-  tempDir: string
+  tempDir: string,
+  onProgress?: (done: number) => void
 ): Promise<void> {
-  await run(['magick', ...frames.map((f) => join(framesDir, f)), `pdf:${pdfPath}`], {
-    step: 'Building the PDF',
-    env: {
-      MAGICK_MEMORY_LIMIT,
-      MAGICK_MAP_LIMIT,
-      MAGICK_TEMPORARY_PATH: tempDir,
-    },
-  })
+  const env = { MAGICK_MEMORY_LIMIT, MAGICK_MAP_LIMIT, MAGICK_TEMPORARY_PATH: tempDir }
+  const magick = (images: string[], out: string) =>
+    run(['magick', ...images.map((f) => join(framesDir, f)), `pdf:${out}`], { step: 'Building the PDF', env })
+
+  if (frames.length <= PDF_CHUNK || !hasQpdf()) {
+    await magick(frames, pdfPath)
+    onProgress?.(frames.length)
+    return
+  }
+
+  const parts: string[] = []
+  for (let i = 0; i < frames.length; i += PDF_CHUNK) {
+    const part = join(tempDir, `part_${String(parts.length + 1).padStart(4, '0')}.pdf`)
+    await magick(frames.slice(i, i + PDF_CHUNK), part)
+    parts.push(part)
+    onProgress?.(Math.min(i + PDF_CHUNK, frames.length))
+  }
+  await run(['qpdf', '--empty', '--pages', ...parts, '--', pdfPath], { step: 'Joining the PDF' })
+  await Promise.all(parts.map((p) => rm(p, { force: true })))
+}
+
+export interface VideoInfo {
+  /** null when the file doesn't say (common for WebM from browser recorders). */
+  durationSeconds: number | null
+  width: number
+  height: number
+}
+
+/**
+ * Read a video's duration and size with ffprobe. Throws a CommandError with a
+ * message for users if the file isn't a video ffmpeg can read.
+ */
+export async function probeVideo(videoPath: string): Promise<VideoInfo> {
+  const proc = Bun.spawn(
+    [
+      'ffprobe', '-v', 'error',
+      '-show_entries', 'format=duration:stream=codec_type,width,height,duration',
+      '-of', 'json', videoPath,
+    ],
+    { stdout: 'pipe', stderr: 'pipe' }
+  )
+  const [out, err, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  if (code !== 0) {
+    throw new CommandError(
+      "The upload isn't a video ffmpeg can read. It may be incomplete or corrupted: re-export the recording and upload it again.",
+      'ffprobe',
+      code,
+      null,
+      err.trim()
+    )
+  }
+  const info = JSON.parse(out) as {
+    format?: { duration?: string }
+    streams?: { codec_type?: string; width?: number; height?: number; duration?: string }[]
+  }
+  const video = info.streams?.find((s) => s.codec_type === 'video' && s.width)
+  if (!video) {
+    throw new CommandError('The file has no video in it (it may be audio only).', 'ffprobe', 0, null, out)
+  }
+  const duration = Number(info.format?.duration ?? video.duration)
+  return {
+    durationSeconds: Number.isFinite(duration) && duration > 0 ? duration : null,
+    width: video.width ?? 0,
+    height: video.height ?? 0,
+  }
+}
+
+/** About how many screenshots a video of this length makes (ffmpeg's fps filter rounds to the nearest frame). */
+export function expectedFrames(durationSeconds: number, intervalSeconds: number): number {
+  return Math.max(1, Math.round(durationSeconds / intervalSeconds))
 }
 
 export async function listFrames(framesDir: string): Promise<string[]> {

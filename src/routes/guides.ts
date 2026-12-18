@@ -1,14 +1,29 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi'
 import type { Hook } from '@hono/zod-openapi'
 import { HTTPException } from 'hono/http-exception'
-import { ClientResponseError } from 'pocketbase'
-import { serveGuideFile } from '../lib/files'
-import { createGuide, deleteGuide, getGuide, type Guide, isRunning, listGuides, processGuide, transcriptFile } from '../lib/guides'
-import { MAX_UPLOAD_MB } from '../lib/limits'
+import { publicOrigin } from '../lib/clientIp'
+import { getGuide, type Guide, listGuides } from '../lib/guides'
+import { MAX_FRAMES, MAX_UPLOAD_MB, UPLOAD_RATE_LIMIT } from '../lib/limits'
+import { presentGuide } from '../lib/present'
+import { queuePosition, queuePositions, waitForGuide } from '../lib/queue'
+import { createShareLink, isActive, listShareLinks, revokeShareLink, SHARE_EXPIRY_DAYS, type ShareLink, shareUrl } from '../lib/shareLinks'
 import { segmentsByFrame } from '../lib/transcribe'
-import { guideZipResponse } from '../lib/zip'
-import { missingDependencies } from '../lib/media'
 import type { AppEnv } from '../middleware'
+import {
+  frameIndex,
+  frameResponse,
+  guideEvents,
+  pdfResponse,
+  recordId,
+  removeGuide,
+  requireCompleted,
+  retryGuide,
+  startGuide,
+  transcriptFormat,
+  transcriptResponse,
+  videoResponse,
+  zipResponse,
+} from './shared'
 
 /** Validation failures: `{ error: 'Validation failed', issues: [{ slot, issues: [{ message, path }] }] }`. */
 export const validationHook: Hook<unknown, AppEnv, string, unknown> = (result, c) => {
@@ -23,9 +38,6 @@ const app = new OpenAPIHono<AppEnv>({ defaultHook: validationHook })
 
 // ── Schemas ────────────────────────────────────────────────────────────────
 
-/** PocketBase record ids: 15 lowercase letters and digits. */
-export const recordId = z.string().regex(/^[a-z0-9]{15}$/, 'Invalid id')
-
 const idParam = z.object({
   id: recordId.openapi({ param: { name: 'id', in: 'path' }, example: 'a1b2c3d4e5f6g7h' }),
 })
@@ -33,8 +45,6 @@ const idParam = z.object({
 /** `true`/`false`, `1`/`0`, `yes`/`no` in a query string. */
 const queryBool = (fallback: boolean, description: string) =>
   z.stringbool().default(fallback).openapi({ type: 'boolean', default: fallback, description })
-
-export const transcriptFormat = z.enum(['txt', 'srt', 'vtt', 'json']).default('txt')
 
 export const uploadSchema = z.object({
   video: z
@@ -46,6 +56,24 @@ export const uploadSchema = z.object({
     .max(3600)
     .default(2)
     .openapi({ type: 'number', description: 'Seconds between screenshots', example: 2 }),
+})
+
+/** The API also takes a webhook URL for this guide only. */
+const apiUploadSchema = uploadSchema.extend({
+  callbackUrl: z
+    .string()
+    .trim()
+    .max(2000)
+    .optional()
+    .transform((v) => v || undefined)
+    .openapi({
+      type: 'string',
+      format: 'uri',
+      description:
+        "Where to POST the guide when it's completed or fails, instead of your default webhook. " +
+        'Signed with your webhook secret (see the Webhooks page).',
+      example: 'https://example.com/hooks/video-2-image',
+    }),
 })
 
 const ErrorSchema = z
@@ -72,23 +100,43 @@ const SegmentSchema = z
   })
   .openapi('TranscriptSegment')
 
+const ProgressSchema = z
+  .object({
+    step: z.string().openapi({ example: 'Extracting screenshots' }),
+    done: z.number().int(),
+    total: z.number().int().openapi({ description: '0 when unknown' }),
+  })
+  .openapi('Progress')
+
 const GuideSchema = z
   .object({
     id: z.string(),
     status: z.enum(['queued', 'processing', 'completed', 'failed']),
     videoName: z.string().openapi({ description: 'Original file name without extension' }),
     intervalSeconds: z.number(),
+    durationSeconds: z.number().nullable().openapi({ description: 'Length of the video; null when unknown' }),
+    width: z.number().int().nullable(),
+    height: z.number().int().nullable(),
     frameCount: z.number().int(),
+    sizeBytes: z.number().int().openapi({ description: 'Storage used by the video and everything made from it' }),
+    queuePosition: z.number().int().nullable().openapi({ description: 'While queued: 1 = next to be processed' }),
+    progress: ProgressSchema.nullable().openapi({ description: 'While processing: the current step' }),
     error: z.object({ message: z.string(), details: z.string().optional() }).nullable(),
     transcript: z.object({
       status: z.enum(['completed', 'no_audio', 'failed']).nullable(),
       error: z.string().nullable(),
       text: z.string().nullable(),
     }),
+    webhook: z.object({
+      url: z.string().nullable().openapi({ description: "This guide's own callbackUrl, if it has one" }),
+      status: z.enum(['pending', 'delivered', 'failed']).nullable(),
+      error: z.string().nullable(),
+    }),
     createdAt: z.string(),
     updatedAt: z.string(),
     links: z.object({
       self: z.string(),
+      events: z.string(),
       frames: z.string(),
       video: z.string().nullable(),
       pdf: z.string().nullable(),
@@ -97,6 +145,18 @@ const GuideSchema = z
     }),
   })
   .openapi('Guide')
+
+const ShareLinkSchema = z
+  .object({
+    id: z.string(),
+    url: z.string().openapi({ example: 'https://video2image.example.com/s/k3J9...' }),
+    expiresAt: z.string().nullable().openapi({ description: 'null: never expires' }),
+    revokedAt: z.string().nullable(),
+    active: z.boolean(),
+    lastViewedAt: z.string().nullable(),
+    createdAt: z.string(),
+  })
+  .openapi('ShareLink')
 
 const FrameSchema = z
   .object({
@@ -125,6 +185,7 @@ const common = {
   401: error('Missing, invalid or revoked API key'),
 } as const
 const withGuide = { ...common, 404: error('Guide not found') } as const
+const rateLimited = error(`More than ${UPLOAD_RATE_LIMIT} uploads and retries in the last hour. See the Retry-After header`)
 
 /** Either header works: see the security schemes registered in index.ts. */
 const security: Record<string, string[]>[] = [{ bearerAuth: [] }, { apiKeyHeader: [] }]
@@ -138,97 +199,16 @@ async function findGuide(id: string, userId: string): Promise<Guide> {
   return guide
 }
 
-function present(guide: Guide): z.infer<typeof GuideSchema> {
-  const base = `/api/guides/${guide.id}`
+function presentLink(origin: string, link: ShareLink): z.infer<typeof ShareLinkSchema> {
   return {
-    id: guide.id,
-    status: guide.status,
-    videoName: guide.videoName,
-    intervalSeconds: guide.interval,
-    frameCount: guide.frameCount,
-    error: guide.errorMessage
-      ? { message: guide.errorMessage, details: guide.errorDetails || undefined }
-      : null,
-    transcript: {
-      status: guide.transcriptStatus || null,
-      error: guide.transcriptError || null,
-      text: guide.transcriptSegments?.map((s) => s.text).join(' ') ?? null,
-    },
-    createdAt: guide.created,
-    updatedAt: guide.updated,
-    links: {
-      self: base,
-      frames: `${base}/frames`,
-      video: guide.video ? `${base}/video` : null,
-      pdf: guide.status === 'completed' && guide.pdf ? `${base}/pdf` : null,
-      zip: guide.status === 'completed' ? `${base}/zip` : null,
-      transcript: guide.transcriptStatus === 'completed' ? `${base}/transcript` : null,
-    },
+    id: link.id,
+    url: shareUrl(origin, link),
+    expiresAt: link.expiresAt || null,
+    revokedAt: link.revokedAt || null,
+    active: isActive(link),
+    lastViewedAt: link.lastViewedAt || null,
+    createdAt: link.created,
   }
-}
-
-/** A completed guide, or 409. */
-function requireCompleted(guide: Guide, what: string): Guide {
-  if (guide.status !== 'completed') {
-    throw new HTTPException(409, { message: `Guide is ${guide.status}; ${what} not available` })
-  }
-  return guide
-}
-
-/** Shared by the API and the web UI: a guide's transcript in one format. */
-export async function transcriptResponse(guide: Guide, format: z.infer<typeof transcriptFormat>): Promise<Response> {
-  if (guide.transcriptStatus !== 'completed') {
-    const reason = guide.transcriptError || (guide.transcriptStatus ? 'no transcript' : 'the guide was not transcribed')
-    throw new HTTPException(404, { message: `Transcript not available: ${reason}` })
-  }
-  if (format === 'json') {
-    return Response.json({ id: guide.id, segments: guide.transcriptSegments ?? [] })
-  }
-  const stored = transcriptFile(guide, format)
-  if (!stored) throw new HTTPException(404, { message: `No .${format} transcript for this guide` })
-  return serveGuideFile(guide, stored, { downloadName: `${guide.videoName}.${format}`, disposition: 'attachment' })
-}
-
-/** Shared by the API and the web UI: validate, store and start processing an upload. */
-export async function startGuide(userId: string, video: File, interval: number): Promise<Guide> {
-  const missing = missingDependencies()
-  if (missing.length > 0) {
-    throw new HTTPException(503, {
-      message: `Missing required tools on the server: ${missing.join(', ')}`,
-    })
-  }
-  if (video.size === 0) throw new HTTPException(400, { message: 'video is empty' })
-  try {
-    return await createGuide(userId, video, interval)
-  } catch (err) {
-    if (!(err instanceof ClientResponseError)) throw err
-    // The full error (PocketBase's own log has the storage backend's reason)
-    console.error('Saving the upload failed:', err.status, err.url, JSON.stringify(err.response))
-    throw uploadFailure(err)
-  }
-}
-
-/** Turn PocketBase's answer to storing an upload into a status and a message for the user. */
-function uploadFailure(err: ClientResponseError): HTTPException {
-  if (err.status === 0) {
-    return new HTTPException(503, { message: "Saving the upload failed: the server couldn't reach its database (PocketBase). Try again later." })
-  }
-  if (err.status === 413) {
-    return new HTTPException(413, { message: 'Saving the upload failed: the video is too large for storage.' })
-  }
-  // Per-field validation errors, e.g. { video: { message: 'file too large' } }: a problem with the upload
-  const fields = Object.entries((err.response?.data ?? {}) as Record<string, { message?: string }>)
-    .map(([field, e]) => `${field}: ${e?.message ?? 'invalid'}`)
-  if (fields.length > 0) {
-    return new HTTPException(400, { message: `Saving the upload failed: storage rejected it (${fields.join('; ')}).` })
-  }
-  // Otherwise the file storage itself failed (e.g. S3 denied the write): a server problem
-  return new HTTPException(502, {
-    message:
-      'Saving the upload failed: the file storage rejected it. ' +
-      "This is a problem with the server's storage, not your video; whoever runs the server should check " +
-      "PocketBase's file storage settings and logs.",
-  })
 }
 
 // ── Routes ─────────────────────────────────────────────────────────────────
@@ -240,34 +220,35 @@ app.openapi(
     operationId: 'createGuide',
     summary: 'Create a guide',
     description:
-      'Upload a recording and start building the guide. Returns 202 with the queued guide; ' +
-      'add `?wait=true` to block until it finishes and get the final guide back.',
+      'Upload a recording. It is checked (it must be a video, and make at most ' +
+      `${MAX_FRAMES || 'any number of'} screenshots), stored and queued; guides are processed in the order they arrive. ` +
+      'Returns 202 with the queued guide: follow `links.events` for progress, poll `links.self`, or set a webhook. ' +
+      'Add `?wait=true` to block until it finishes and get the final guide back.',
     request: {
-      body: { required: true, content: { 'multipart/form-data': { schema: uploadSchema } } },
+      body: { required: true, content: { 'multipart/form-data': { schema: apiUploadSchema } } },
       query: z.object({ wait: queryBool(false, 'Block until the guide is finished') }),
     },
     responses: {
       201: json(GuideSchema, 'Finished guide (with `?wait=true`)'),
-      202: json(GuideSchema, 'Guide accepted and processing'),
+      202: json(GuideSchema, 'Guide accepted and queued'),
       ...common,
-      413: error(`The video is larger than ${MAX_UPLOAD_MB} MB, or too large for storage`),
+      413: error(`The video is larger than ${MAX_UPLOAD_MB} MB, too large for storage, or over your storage quota`),
       422: json(GuideSchema, 'Processing failed (with `?wait=true`)'),
+      429: rateLimited,
       502: error('File storage rejected the upload'),
       503: error('ffmpeg or ImageMagick is missing on the server, or PocketBase is unreachable'),
     },
   }),
   async (c) => {
     const form = c.req.valid('form')
-    const guide = await startGuide(c.get('userId'), form.video, form.interval)
+    const guide = await startGuide(c.get('userId'), form.video, form.interval, form.callbackUrl)
     c.header('Location', `/api/guides/${guide.id}`)
 
     if (c.req.valid('query').wait) {
-      const done = await processGuide(guide, form.video)
-      return done.status === 'completed' ? c.json(present(done), 201) : c.json(present(done), 422)
+      const done = await waitForGuide(guide.id)
+      return done.status === 'completed' ? c.json(presentGuide(done), 201) : c.json(presentGuide(done), 422)
     }
-
-    void processGuide(guide, form.video)
-    return c.json(present(guide), 202)
+    return c.json(presentGuide(guide, { queuePosition: await queuePosition(guide) }), 202)
   }
 )
 
@@ -277,10 +258,43 @@ app.openapi(
     path: '/',
     operationId: 'listGuides',
     summary: 'List guides',
-    description: "The key owner's guides, newest first.",
-    responses: { 200: json(z.object({ guides: z.array(GuideSchema) }), 'Your guides'), ...common },
+    description: "The key owner's guides, newest first, a page at a time.",
+    request: {
+      query: z.object({
+        page: z.coerce.number().int().min(1).default(1).openapi({ type: 'integer', default: 1 }),
+        perPage: z.coerce.number().int().min(1).max(200).default(50).openapi({ type: 'integer', default: 50, maximum: 200 }),
+        search: z.string().trim().max(200).optional().openapi({ description: 'Only guides whose name contains this' }),
+      }),
+    },
+    responses: {
+      200: json(
+        z.object({
+          guides: z.array(GuideSchema),
+          page: z.number().int(),
+          perPage: z.number().int(),
+          totalItems: z.number().int(),
+          totalPages: z.number().int(),
+        }),
+        'A page of your guides'
+      ),
+      ...common,
+    },
   }),
-  async (c) => c.json({ guides: (await listGuides(c.get('userId'))).map(present) }, 200)
+  async (c) => {
+    const { page, perPage, search } = c.req.valid('query')
+    const result = await listGuides(c.get('userId'), { page, perPage, search })
+    const positions = result.items.some((g) => g.status === 'queued') ? await queuePositions() : new Map<string, number>()
+    return c.json(
+      {
+        guides: result.items.map((g) => presentGuide(g, { queuePosition: positions.get(g.id) ?? null })),
+        page: result.page,
+        perPage: result.perPage,
+        totalItems: result.totalItems,
+        totalPages: result.totalPages,
+      },
+      200
+    )
+  }
 )
 
 app.openapi(
@@ -292,7 +306,52 @@ app.openapi(
     request: { params: idParam },
     responses: { 200: json(GuideSchema, 'The guide and its status'), ...withGuide },
   }),
-  async (c) => c.json(present(await findGuide(c.req.valid('param').id, c.get('userId'))), 200)
+  async (c) => {
+    const guide = await findGuide(c.req.valid('param').id, c.get('userId'))
+    return c.json(presentGuide(guide, { queuePosition: await queuePosition(guide) }), 200)
+  }
+)
+
+app.openapi(
+  route({
+    method: 'get',
+    path: '/{id}/events',
+    operationId: 'getGuideEvents',
+    summary: 'Follow progress (server-sent events)',
+    description:
+      'A `text/event-stream` with an `update` event, whose data is the guide as JSON, now and whenever its ' +
+      'status, progress or queue position changes. The stream ends once the guide is completed or failed. ' +
+      '`ping` events are sent every 20 seconds to keep the connection open.',
+    request: { params: idParam },
+    responses: {
+      200: { content: { 'text/event-stream': { schema: z.string() } }, description: 'The event stream' },
+      ...withGuide,
+    },
+  }),
+  async (c) => guideEvents(c, await findGuide(c.req.valid('param').id, c.get('userId')))
+)
+
+app.openapi(
+  route({
+    method: 'post',
+    path: '/{id}/retry',
+    operationId: 'retryGuide',
+    summary: 'Retry a failed guide',
+    description:
+      'Queue a failed guide again, using the video that is already stored. Its screenshots, PDF and transcript ' +
+      'from the failed attempt are deleted. Counts toward the upload rate limit.',
+    request: { params: idParam },
+    responses: {
+      202: json(GuideSchema, 'Guide queued again'),
+      ...withGuide,
+      409: error('The guide has not failed, or its video is no longer stored'),
+      429: rateLimited,
+    },
+  }),
+  async (c) => {
+    const guide = await retryGuide(await findGuide(c.req.valid('param').id, c.get('userId')))
+    return c.json(presentGuide(guide, { queuePosition: await queuePosition(guide) }), 202)
+  }
 )
 
 app.openapi(
@@ -311,16 +370,7 @@ app.openapi(
       409: error('The guide is not completed'),
     },
   }),
-  async (c) => {
-    const guide = await findGuide(c.req.valid('param').id, c.get('userId'))
-    if (guide.status !== 'completed' || !guide.pdf) {
-      throw new HTTPException(409, { message: `Guide is ${guide.status}; PDF not available` })
-    }
-    return serveGuideFile(guide, guide.pdf, {
-      downloadName: `${guide.videoName}.pdf`,
-      disposition: c.req.valid('query').download ? 'attachment' : 'inline',
-    })
-  }
+  async (c) => pdfResponse(await findGuide(c.req.valid('param').id, c.get('userId')), c.req.valid('query').download)
 )
 
 app.openapi(
@@ -337,8 +387,7 @@ app.openapi(
       409: error('The guide is not completed'),
     },
   }),
-  async (c) =>
-    guideZipResponse(requireCompleted(await findGuide(c.req.valid('param').id, c.get('userId')), 'zip'))
+  async (c) => zipResponse(await findGuide(c.req.valid('param').id, c.get('userId')))
 )
 
 app.openapi(
@@ -382,11 +431,7 @@ app.openapi(
       404: error('Guide or video not found'),
     },
   }),
-  async (c) => {
-    const guide = await findGuide(c.req.valid('param').id, c.get('userId'))
-    if (!guide.video) throw new HTTPException(404, { message: 'Video not found' })
-    return serveGuideFile(guide, guide.video, { disposition: 'attachment', range: c.req.header('Range') })
-  }
+  async (c) => videoResponse(await findGuide(c.req.valid('param').id, c.get('userId')), c.req.header('Range'))
 )
 
 app.openapi(
@@ -432,11 +477,12 @@ app.openapi(
     summary: 'Get a screenshot',
     request: {
       params: idParam.extend({
-        index: z.coerce
-          .number()
-          .int()
-          .min(1)
-          .openapi({ type: 'integer', param: { name: 'index', in: 'path' }, description: '1-based', example: 1 }),
+        index: frameIndex.openapi({
+          type: 'integer',
+          param: { name: 'index', in: 'path' },
+          description: '1-based',
+          example: 1,
+        }),
       }),
       query: z.object({ thumb: queryBool(false, 'Return a 480px-wide thumbnail') }),
     },
@@ -448,10 +494,7 @@ app.openapi(
   }),
   async (c) => {
     const { id, index } = c.req.valid('param')
-    const guide = await findGuide(id, c.get('userId'))
-    const name = guide.frames[index - 1]
-    if (!name) throw new HTTPException(404, { message: `Frame ${index} not found` })
-    return serveGuideFile(guide, name, { thumb: c.req.valid('query').thumb ? '480x0' : undefined })
+    return frameResponse(await findGuide(id, c.get('userId')), index, c.req.valid('query').thumb)
   }
 )
 
@@ -461,7 +504,7 @@ app.openapi(
     path: '/{id}',
     operationId: 'deleteGuide',
     summary: 'Delete a guide',
-    description: 'Removes the guide and all its files.',
+    description: 'Removes the guide, all its files and its share links.',
     request: { params: idParam },
     responses: {
       204: { description: 'Deleted' },
@@ -470,9 +513,95 @@ app.openapi(
     },
   }),
   async (c) => {
+    await removeGuide(await findGuide(c.req.valid('param').id, c.get('userId')))
+    return c.body(null, 204)
+  }
+)
+
+// ── Share links ────────────────────────────────────────────────────────────
+
+const linkParams = idParam.extend({
+  linkId: recordId.openapi({ param: { name: 'linkId', in: 'path' }, example: 'q9w8e7r6t5y4u3i' }),
+})
+
+app.openapi(
+  route({
+    method: 'post',
+    path: '/{id}/share-links',
+    operationId: 'createShareLink',
+    tags: ['Share links'],
+    summary: 'Create a share link',
+    description:
+      'A public, read-only link to a completed guide: anyone with it can see the screenshots and transcript ' +
+      'and download the PDF and zip, but not the original video. It works until it expires or is revoked.',
+    request: {
+      params: idParam,
+      body: {
+        required: false,
+        content: {
+          'application/json': {
+            schema: z.object({
+              expiresInDays: z
+                .number()
+                .int()
+                .refine((d) => (SHARE_EXPIRY_DAYS as readonly number[]).includes(d), {
+                  message: `expiresInDays must be one of ${SHARE_EXPIRY_DAYS.join(', ')}`,
+                })
+                .default(7)
+                .openapi({ description: `One of ${SHARE_EXPIRY_DAYS.join(', ')}; 0 = never expires`, example: 7 }),
+            }),
+          },
+        },
+      },
+    },
+    responses: {
+      201: json(ShareLinkSchema, 'The new link'),
+      ...withGuide,
+      409: error('The guide is not completed'),
+    },
+  }),
+  async (c) => {
+    const guide = requireCompleted(await findGuide(c.req.valid('param').id, c.get('userId')), 'sharing is')
+    const body = c.req.valid('json') as { expiresInDays?: number } | undefined
+    const link = await createShareLink(guide, body?.expiresInDays ?? 7)
+    return c.json(presentLink(publicOrigin(c), link), 201)
+  }
+)
+
+app.openapi(
+  route({
+    method: 'get',
+    path: '/{id}/share-links',
+    operationId: 'listShareLinks',
+    tags: ['Share links'],
+    summary: 'List share links',
+    description: "A guide's share links, newest first, including expired and revoked ones.",
+    request: { params: idParam },
+    responses: { 200: json(z.object({ links: z.array(ShareLinkSchema) }), 'The links'), ...withGuide },
+  }),
+  async (c) => {
     const guide = await findGuide(c.req.valid('param').id, c.get('userId'))
-    if (isRunning(guide)) throw new HTTPException(409, { message: 'Guide is still processing' })
-    await deleteGuide(guide.id)
+    const origin = publicOrigin(c)
+    return c.json({ links: (await listShareLinks(guide.id)).map((l) => presentLink(origin, l)) }, 200)
+  }
+)
+
+app.openapi(
+  route({
+    method: 'delete',
+    path: '/{id}/share-links/{linkId}',
+    operationId: 'revokeShareLink',
+    tags: ['Share links'],
+    summary: 'Revoke a share link',
+    request: { params: linkParams },
+    responses: { 204: { description: 'Revoked' }, ...common, 404: error('Guide or link not found, or already revoked') },
+  }),
+  async (c) => {
+    const { id, linkId } = c.req.valid('param')
+    const guide = await findGuide(id, c.get('userId'))
+    if (!(await revokeShareLink(guide.id, linkId))) {
+      throw new HTTPException(404, { message: 'Share link not found or already revoked' })
+    }
     return c.body(null, 204)
   }
 )

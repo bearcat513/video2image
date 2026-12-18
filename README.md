@@ -10,28 +10,34 @@ Built with [Hono](https://hono.dev) on [Bun](https://bun.sh), with
 storage. It has two interfaces:
 
 - **A web UI** (server-rendered with `hono/jsx`). Users sign in, upload
-  recordings, view and download guides, and create or revoke their own API
+  recordings, follow their progress, view and download guides, share them with
+  public read-only links, set up webhooks, and create or revoke their own API
   keys.
 - **A REST API** under `/api`, protected by per-user API keys.
+
+Uploads wait in a queue and are processed one at a time, so memory use doesn't
+depend on how many people upload at once.
 
 ## Requirements
 
 - [Bun](https://bun.sh)
 - `ffmpeg`, to extract the screenshots
 - `magick` (ImageMagick 7), to build the PDF
+- `qpdf`, to join the PDF's parts. Optional: without it, each PDF is built in
+  one ImageMagick call, which needs much more memory for long recordings
 - `whisper-cli` ([whisper.cpp](https://github.com/ggml-org/whisper.cpp)) and a
   speech model, to transcribe the audio. Optional: without them, guides are
   made without a transcript
 - A [PocketBase](https://pocketbase.io/docs/) server (v0.23 or later)
 
 ```sh
-brew install ffmpeg imagemagick whisper-cpp   # macOS
-sudo apt install ffmpeg imagemagick           # Debian / Ubuntu (build whisper.cpp from source)
+brew install ffmpeg imagemagick qpdf whisper-cpp   # macOS
+sudo apt install ffmpeg imagemagick qpdf           # Debian / Ubuntu (build whisper.cpp from source)
 bun run whisper-model                         # downloads models/ggml-base.en.bin (142 MB)
 ```
 
-The Docker image builds `whisper-cli` and includes the model, so none of this
-is needed with Docker Compose.
+The Docker image includes all of these and builds `whisper-cli` with the
+model, so none of this is needed with Docker Compose.
 
 ## Getting started
 
@@ -122,7 +128,7 @@ Or run PocketBase without Docker, and the app with `bun run dev:app`:
 `GET /api` lists the endpoints, and `GET /health` tells you whether `ffmpeg`,
 `magick` and PocketBase are available. It also reports whether transcription is
 available, but it doesn't fail without it:
-`{"ok":true,"missing":[],"pocketbase":true,"transcription":{"available":true,"problem":null}}`.
+`{"ok":true,"missing":[],"pocketbase":true,"qpdf":true,"transcription":{"available":true,"problem":null}}`.
 
 ### Configuration
 
@@ -137,7 +143,15 @@ available, but it doesn't fail without it:
 | `WHISPER_MODEL` | `models/ggml-base.en.bin` | The whisper.cpp model file (the Docker image sets `/app/models/ggml-base.en.bin`) |
 | `WHISPER_LANGUAGE` | `en` | Spoken language, or `auto` to detect it. `.en` models only do English |
 | `WHISPER_THREADS` | all CPUs (max 8) | CPU threads for transcription |
-| `APP_URL` | (unset) | The public URL, accepted as an origin by the CSRF check. Only needed behind a proxy that strips `Sec-Fetch-Site` |
+| `APP_URL` | (unset) | The public URL, e.g. `https://video2image.example.com`. Used for share link URLs and the links in webhooks, and accepted as an origin by the CSRF check. Set it in production |
+| `TRUST_PROXY` | (unset) | Set to `true` behind a reverse proxy (Coolify, Traefik, nginx, Azure), or to the number of proxies in a row (e.g. `2` for Cloudflare in front of Coolify). The app then takes the client's IP from `X-Forwarded-For`, for the request log and sign-in rate limit. Leave it unset without a proxy: anyone could fake that header |
+| `MAX_CONCURRENT_GUIDES` | `1` | How many guides are processed at the same time. Each one runs ffmpeg, ImageMagick and whisper, so raise it only with plenty of memory and CPU |
+| `MAX_FRAMES` | `2000` | The most screenshots a guide may have; longer recordings need a larger interval. `0` = no limit |
+| `LOGIN_RATE_LIMIT` | `10` | Sign-in attempts per IP address per minute. `0` = no limit |
+| `UPLOAD_RATE_LIMIT` | `30` | Uploads and retries per user per hour. `0` = no limit |
+| `STORAGE_QUOTA_MB` | (unset) | Storage per user in MB (the videos and everything made from them). Unset or `0` = no quota |
+| `REQUEST_LOG_DAYS` | `90` | Days to keep the request log. `0` = keep it forever |
+| `WEBHOOK_ALLOW_PRIVATE` | (unset) | `true` lets webhooks go to localhost and private networks. Off by default, so users can't reach services inside the server's network |
 
 Bun loads `.env` automatically. `.env` is git-ignored.
 
@@ -150,6 +164,7 @@ volume. If you don't need the PocketBase dashboard from outside the server,
 remove `pocketbase`'s `ports` entry, or bind it to `127.0.0.1:8090:8090`.
 
 The app's `Dockerfile` stores nothing on disk, so the app needs no volume.
+Behind a reverse proxy, set `TRUST_PROXY=true` and `APP_URL` to the public URL.
 PocketBase holds all the data. [coolify-deployment.md](.md/coolify-deployment.md)
 covers deploying to [Coolify](https://coolify.io), with Compose or as two
 separate resources. [azure-deployment.md](.md/azure-deployment.md) compares the
@@ -174,19 +189,32 @@ requests.
 Each upload becomes a **guide**, a record in PocketBase's `guides` collection,
 and goes through these steps:
 
-1. **Store the upload.** The video is saved on the guide record, with status
-   `queued`.
-2. **Extract screenshots.** In a temporary folder, `ffmpeg` saves one PNG every
-   `interval` seconds (`-vf fps=1/<interval>`).
-3. **Build the PDF.** `magick` combines the screenshots, in order, into one
-   PDF.
-4. **Transcribe**, at the same time as steps 2 and 3. `ffprobe` checks for an
-   audio track, `ffmpeg` extracts it as 16 kHz mono WAV, and `whisper-cli`
-   turns it into timed text (`.txt`, `.srt`, `.vtt`, plus the segments as
-   JSON).
+1. **Check and store the upload.** `ffprobe` reads its length and size. An
+   upload that isn't a video, would make more than `MAX_FRAMES` screenshots, or
+   doesn't fit the owner's storage quota is rejected straight away with a
+   message saying why. Otherwise the video is saved on the guide record, with
+   status `queued`.
+2. **Wait in the queue.** A worker takes the oldest queued guide, marks it
+   `processing`, and downloads its video to a temporary folder. It runs
+   `MAX_CONCURRENT_GUIDES` guides at a time (default 1).
+3. **Extract screenshots.** `ffmpeg` saves one PNG every `interval` seconds
+   (`-vf fps=1/<interval>`).
+4. **Build the PDF.** `magick` turns every 20 screenshots into a PDF, and
+   `qpdf` joins them in order. ImageMagick holds every image of a call in
+   memory, so this keeps its memory use the same for any length of recording.
+5. **Save the screenshots**, straight from disk, 25 per request.
+6. **Transcribe.** `ffprobe` checks for an audio track, `ffmpeg` extracts it
+   as 16 kHz mono WAV, and `whisper-cli` turns it into timed text (`.txt`,
+   `.srt`, `.vtt`, plus the segments as JSON). This runs after the PDF rather
+   than alongside it, so whisper and ImageMagick never need memory at the same
+   time.
+7. **Save the PDF and transcript**, mark the guide `completed`, delete the
+   temporary folder, and send the webhook if there is one.
 
-The screenshots, the PDF and the transcript are uploaded to the guide record,
-and the temporary folder is deleted.
+While it runs, the guide's `progress` says which step it is on and how far
+along (for example `Building the PDF: 40 of 120`). The guide page shows it
+live, and API clients can follow it as server-sent events
+(`GET /api/guides/:id/events`).
 
 Transcription never fails a guide. Its result is in `transcriptStatus`:
 `completed` (possibly with no speech), `no_audio`, or `failed` with
@@ -194,19 +222,49 @@ Transcription never fails a guide. Its result is in `transcriptStatus`:
 was added. In the UI each screenshot is captioned with the speech that starts
 between it and the next screenshot.
 
-The status moves from `queued` to `processing`, then to `completed` or
-`failed`. If a step fails, the guide keeps two things. `errorMessage` says which
-step failed, why, and what to try, for example *"Building the PDF failed:
-magick ran out of memory and was stopped by the system (exit code 137)…"* or
-*"Extracting screenshots failed: the upload isn't a valid video…"*.
-`errorDetails` holds the tool's own output or the storage error. The web UI
-shows both, and the API returns them as `error.message` and `error.details`.
+If a step fails, the guide becomes `failed` and keeps two things.
+`errorMessage` says which step failed, why, and what to try, for example
+*"Building the PDF failed: magick ran out of memory and was stopped by the
+system (exit code 137)…"*. `errorDetails` holds the tool's own output or the
+storage error. The web UI shows both, and the API returns them as
+`error.message` and `error.details`. The video is kept, so a failed guide can
+be **retried** without uploading it again (the **Retry** button, or
+`POST /api/guides/:id/retry`).
 
-ImageMagick would normally hold every screenshot of a guide in memory while it
-builds the PDF, and in a container with little RAM that gets it killed. Its
-memory is capped (see `MAGICK_MEMORY_LIMIT`), so large guides spill to disk
-instead and still finish. A guide that was still running when the server
-stopped is marked `failed` on the next start.
+ImageMagick's memory is also capped (see `MAGICK_MEMORY_LIMIT`), so a part
+that doesn't fit spills to disk instead of getting the process killed. A guide
+that was still processing when the server stopped goes back in the queue on the
+next start, and leftover temporary folders are deleted.
+
+### Share links
+
+The owner of a completed guide can create **share links** on its page, or with
+`POST /api/guides/:id/share-links`. A link opens a read-only page at
+`/s/<token>` that anyone can view without signing in: the screenshots, the
+transcript, and the PDF, zip and transcript downloads. The original video isn't
+available there. A link expires after 1, 7 (the default), 30 or 90 days, or
+never, and its owner can revoke it at any time. Deleting the guide deletes its
+links. Share pages ask search engines not to index them, and send no
+`Referer`, so the token doesn't leak to other sites.
+
+### Webhooks
+
+When a guide is completed or fails, the server can POST it to a URL as JSON:
+`{"id", "event": "guide.completed" | "guide.failed", "createdAt", "guide": {...}}`,
+with `guide` as `GET /api/guides/:id` returns it (links are absolute when
+`APP_URL` is set). Each user sets a default URL on the **Webhooks** page, and an
+API upload can send its own `callbackUrl` for that guide instead.
+
+Requests are signed with the user's secret, shown on the Webhooks page:
+`X-Webhook-Signature: sha256=<hex>` is the HMAC-SHA256 of
+`<X-Webhook-Timestamp>.<raw body>`. The page shows how to check it. Other
+headers: `X-Webhook-Event`, and `X-Webhook-Id`, which stays the same on every
+retry of a delivery. Any `2xx` answer counts as delivered. Otherwise the
+delivery is retried after 10 seconds, 1 minute and 5 minutes. The outcome is
+saved on the guide (`webhook.status`: `pending`, `delivered` or `failed`).
+Redirects aren't followed. URLs on localhost or private networks are refused
+unless `WEBHOOK_ALLOW_PRIVATE=true`. The page also has a **Send a test event**
+button, which sends a `ping`.
 
 ### Zip downloads
 
@@ -222,30 +280,33 @@ since PNG and PDF are compressed already.
 | Collection | Contents |
 | --- | --- |
 | `users` | PocketBase's built-in auth collection. Accounts are created by an admin in the dashboard; there is no public signup |
-| `guides` | `user`, `status`, `videoName`, `interval`, `frameCount`, `errorMessage`, `errorDetails`, `transcriptStatus`, `transcriptSegments` (JSON: `start`, `end`, `text`), `transcriptError`, `transcriptDetails`, and four protected file fields: `video`, `frames` (one PNG per screenshot, with 480px thumbnails), `pdf` and `transcript` (`.txt`, `.srt`, `.vtt`) |
+| `guides` | `user`, `status`, `videoName`, `interval`, `frameCount`, `durationSeconds`, `width`, `height`, `videoBytes`, `sizeBytes`, `progress` (JSON: `step`, `done`, `total`), `errorMessage`, `errorDetails`, `transcriptStatus`, `transcriptSegments` (JSON: `start`, `end`, `text`), `transcriptError`, `transcriptDetails`, `callbackUrl`, `webhookStatus`, `webhookError`, and four protected file fields: `video`, `frames` (one PNG per screenshot, with 480px thumbnails), `pdf` and `transcript` (`.txt`, `.srt`, `.vtt`) |
 | `api_keys` | `user`, `name`, `prefix` (first characters), `keyHash` (SHA-256, hidden), `lastUsedAt`, `revokedAt` |
 | `requests` | The request log: `method`, `path`, `query`, `status`, `durationMs`, `apiKey`, `user`, `ip`, `userAgent`, `created` |
+| `share_links` | `user`, `guide`, `token` (hidden), `expiresAt`, `revokedAt`, `lastViewedAt` |
+| `webhooks` | One per user: `user`, `url` (the default webhook), `secret` (hidden) |
 
-Every guide and key belongs to a user. Deleting a user deletes their guides
-and keys; their request log entries are kept.
+Every guide, key, share link and webhook setting belongs to a user. Deleting a
+user deletes them all; their request log entries are kept.
 
 The app talks to PocketBase as a superuser and checks ownership itself.
 PocketBase's own API rules are locked down: users may list and view their own
 `guides` and `api_keys` (key hashes stay hidden), and only superusers may write
-anything or read `requests`. Files are **protected**, so they can't be
+anything or read `requests`, `share_links` and `webhooks`. Files are **protected**, so they can't be
 downloaded straight from PocketBase without a file token. The app streams them
 to their owner instead.
 
-The app creates these collections on startup, and adds fields that are missing
-from existing ones. It doesn't change fields, rules or indexes you edit in the
-dashboard.
+The app creates these collections on startup, and adds fields and indexes that
+are missing from existing ones. It doesn't change fields, rules or indexes you
+edit in the dashboard.
 
 ### Authentication
 
 **Web UI.** Users sign in with their PocketBase email and password. The
 PocketBase auth token is kept in an `httpOnly`, `SameSite=Lax` cookie and
 refreshed as it is used. Form posts are protected against CSRF by Hono's
-`csrf()` middleware.
+`csrf()` middleware. Sign-in attempts are limited to `LOGIN_RATE_LIMIT` per IP
+address per minute (`429` after that).
 
 **REST API.** Every `/api/*` request except `GET /api` must carry an API key,
 in either header:
@@ -256,7 +317,7 @@ X-API-Key: v2i_...
 ```
 
 A key sees and manages only its owner's guides. Without a valid key the API
-returns `401`. Create and revoke keys on the **API keys** page, or from the
+returns `401`. A key's `lastUsedAt` is updated at most once a minute. Create and revoke keys on the **API keys** page, or from the
 command line. With Compose, use `bun run api-key:docker` instead, to run it
 inside the `app` container:
 
@@ -275,9 +336,13 @@ revoke it and create a new one.
 Every request, including rejected ones, is written to the `requests`
 collection in the background. Browse and filter it in the PocketBase
 dashboard, or query it with the PocketBase API as a superuser, for example
-`filter=status=401` for failed authentication. It's never trimmed
-automatically. If writing an entry fails, the error is printed and the request
-still completes.
+`filter=status=401` for failed authentication. Entries older than
+`REQUEST_LOG_DAYS` (default 90) are deleted once a day. If writing an entry
+fails, the error is printed and the request still completes.
+
+The `ip` column is the address of the connection, which behind a reverse proxy
+is the proxy's. Set `TRUST_PROXY` to log the client's address from
+`X-Forwarded-For` instead.
 
 ### Migrating from the SQLite version
 
@@ -309,20 +374,25 @@ also works with client generators. Invalid input gets `400` with
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/health` | Checks `ffmpeg`, `magick` and PocketBase (`503` if any is missing) |
+| GET | `/health` | Checks `ffmpeg`, `magick` and PocketBase (`503` if any is missing); also reports `qpdf` and transcription |
 | GET | `/api` | Lists the endpoints (no key needed) |
 | GET | `/api/openapi.json` | OpenAPI 3.1 spec (no key needed) |
 | GET | `/docs` | Swagger UI for the spec (no key needed) |
-| POST | `/api/guides` | Upload a video and start a guide (see below) |
-| GET | `/api/guides` | Your guides, newest first |
-| GET | `/api/guides/:id` | A guide's status and links |
+| POST | `/api/guides` | Upload a video and queue a guide (see below) |
+| GET | `/api/guides` | Your guides, newest first: `?page=` (from 1), `?perPage=` (default 50, max 200), `?search=` (part of the name) |
+| GET | `/api/guides/:id` | A guide's status, progress or queue position, and links |
+| GET | `/api/guides/:id/events` | Follow progress as server-sent events: an `update` event with the guide on every change, ending once it's finished |
+| POST | `/api/guides/:id/retry` | Queue a failed guide again, with its stored video (`409` unless it failed) |
 | GET | `/api/guides/:id/pdf` | Download the PDF (`?download=false` to view it in the browser) |
 | GET | `/api/guides/:id/zip` | Download the PDF, screenshots and transcript as a zip (`409` until the guide is finished) |
 | GET | `/api/guides/:id/transcript` | Download the transcript: `?format=txt` (default), `srt`, `vtt`, or `json` (timed segments). `404` if there is none |
 | GET | `/api/guides/:id/video` | Download the uploaded video |
 | GET | `/api/guides/:id/frames` | List the screenshots with their timestamps |
 | GET | `/api/guides/:id/frames/:index` | One screenshot as a PNG (numbered from 1; `?thumb=true` for a thumbnail) |
-| DELETE | `/api/guides/:id` | Delete a guide and all its files |
+| DELETE | `/api/guides/:id` | Delete a guide, all its files and its share links |
+| POST | `/api/guides/:id/share-links` | Create a share link. JSON body `{"expiresInDays": 7}`: `1`, `7`, `30`, `90`, or `0` for never (default 7). `409` until the guide is completed |
+| GET | `/api/guides/:id/share-links` | A guide's share links, including expired and revoked ones |
+| DELETE | `/api/guides/:id/share-links/:linkId` | Revoke a share link |
 
 ### `POST /api/guides`
 
@@ -332,17 +402,20 @@ Send `multipart/form-data` with:
 | --- | --- | --- |
 | `video` | yes | The screen recording, up to 512 MB |
 | `interval` | no | Seconds between screenshots, default `2` (max `3600`) |
+| `callbackUrl` | no | A webhook for this guide only, instead of your default one (see [Webhooks](#webhooks)) |
 
-Query parameter `wait=true` waits for the guide to finish.
+Query parameter `wait=true` waits for the guide to finish, including any time
+in the queue.
 
 | Status | Meaning |
 | --- | --- |
-| `202` | Accepted; processing in the background |
+| `202` | Accepted and queued. Follow `links.events`, poll `links.self`, or wait for the webhook |
 | `201` | Finished (with `?wait=true`) |
 | `422` | Processing failed (with `?wait=true`); see `error` |
-| `400` | Missing or invalid fields |
+| `400` | Missing or invalid fields; the file isn't a video; or it would make more than `MAX_FRAMES` screenshots (the message says the smallest interval that works) |
 | `401` | Missing, invalid or revoked API key |
-| `413` | The video is larger than 512 MB, or too large for storage |
+| `413` | The video is larger than 512 MB, too large for storage, or over your storage quota |
+| `429` | More than `UPLOAD_RATE_LIMIT` uploads and retries in the last hour; `Retry-After` says when to try again |
 | `502` | File storage rejected the upload (for example S3 denied the write). The app logs PocketBase's answer, and PocketBase's own logs have the storage error |
 | `503` | `ffmpeg` or `magick` is not installed, or PocketBase is unreachable |
 
@@ -354,17 +427,25 @@ Example response:
   "status": "completed",
   "videoName": "My Recording",
   "intervalSeconds": 2,
+  "durationSeconds": 8.2,
+  "width": 1920,
+  "height": 1080,
   "frameCount": 4,
+  "sizeBytes": 2483120,
+  "queuePosition": null,
+  "progress": null,
   "error": null,
   "transcript": {
     "status": "completed",
     "error": null,
     "text": "First, open the settings page. Next, click Export."
   },
+  "webhook": { "url": null, "status": "delivered", "error": null },
   "createdAt": "2026-12-16 10:00:00.000Z",
   "updatedAt": "2026-12-16 10:00:05.000Z",
   "links": {
     "self": "/api/guides/k3x9q2m7v1p8w4z",
+    "events": "/api/guides/k3x9q2m7v1p8w4z/events",
     "frames": "/api/guides/k3x9q2m7v1p8w4z/frames",
     "video": "/api/guides/k3x9q2m7v1p8w4z/video",
     "pdf": "/api/guides/k3x9q2m7v1p8w4z/pdf",
@@ -390,9 +471,21 @@ curl -H "Authorization: Bearer $API_KEY" \
 curl -H "X-API-Key: $API_KEY" \
   -F video=@recording.mov -F interval=5 http://localhost:3000/api/guides
 
-# Check progress, then download the PDF
+# Check progress, or follow it live, then download the PDF
 curl -H "X-API-Key: $API_KEY" http://localhost:3000/api/guides/<id>
+curl -N -H "X-API-Key: $API_KEY" http://localhost:3000/api/guides/<id>/events
 curl -H "X-API-Key: $API_KEY" -OJ http://localhost:3000/api/guides/<id>/pdf
+
+# Upload, and get the result sent to a webhook
+curl -H "X-API-Key: $API_KEY" -F video=@recording.mov \
+  -F callbackUrl=https://example.com/hooks/video-2-image http://localhost:3000/api/guides
+
+# Retry a failed guide
+curl -H "X-API-Key: $API_KEY" -X POST http://localhost:3000/api/guides/<id>/retry
+
+# Share it for 30 days
+curl -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"expiresInDays":30}' http://localhost:3000/api/guides/<id>/share-links
 
 # Everything as one zip, or just the subtitles
 curl -H "X-API-Key: $API_KEY" -OJ http://localhost:3000/api/guides/<id>/zip
@@ -409,9 +502,11 @@ See [getting-started.md](.md/getting-started.md) for a full walkthrough.
 | Path | Page |
 | --- | --- |
 | `/login` | Sign in |
-| `/` | Upload a recording; list your guides |
-| `/guides/:id` | A guide: status, errors, the transcript, a screenshot gallery captioned with what was said, downloads (zip, PDF, transcript, video), delete. Refreshes itself while processing |
+| `/` | Upload a recording; your guides, 25 per page, with search, progress and storage used (when there's a quota) |
+| `/guides/:id` | A guide: live progress or queue position while processing, errors with a **Retry** button, the transcript, a screenshot gallery captioned with what was said, downloads (zip, PDF, transcript, video), share links, delete |
 | `/keys` | Create and revoke API keys. A new key is shown once |
+| `/webhooks` | Set the default webhook URL, see or replace the signing secret, send a test event |
+| `/s/:token` | A guide shared with a link: read-only, no sign-in |
 | `/logout` | Sign out (a `POST`, from the button in the header) |
 
 ## Project layout
@@ -419,19 +514,28 @@ See [getting-started.md](.md/getting-started.md) for a full walkthrough.
 ```
 src/
   index.ts             Hono app: startup, /health, /api, OpenAPI spec and /docs, error handling, mounts the routes
-  middleware.ts        API key and session checks, request logging
+  middleware.ts        API key and session checks, request logging, the upload rate limit
   routes/guides.ts     /api/guides endpoints, input validation and OpenAPI schemas (@hono/zod-openapi)
-  routes/web.tsx       Web UI routes: sign in, guides, files, API keys
+  routes/web.tsx       Web UI routes: sign in, guides, files, share links, API keys, webhooks
+  routes/share.tsx     Public share pages (/s/:token)
+  routes/shared.ts     What the API, web UI and share pages have in common: uploads, retries, files, progress stream
   views/layout.tsx     Page layout, styles, shared components
   views/pages.tsx      Pages (hono/jsx)
   lib/pb.ts            PocketBase client, signed in as a superuser
   lib/schema.ts        Creates the PocketBase collections on startup
   lib/guides.ts        Guide records and the processing steps
+  lib/queue.ts         The processing queue: takes queued guides in order, requeues interrupted ones
+  lib/events.ts        Guide updates inside the process, for progress streams and ?wait=true
+  lib/present.ts       A guide as the API and webhooks show it
+  lib/shareLinks.ts    Share links: create, list, revoke, resolve
+  lib/webhooks.ts      Webhook settings, signing, delivery and retries
+  lib/rateLimit.ts     In-memory rate limiter
+  lib/clientIp.ts      The client's IP and the public origin (TRUST_PROXY, APP_URL)
   lib/apiKeys.ts       API key creation, verification and revocation
   lib/session.ts       Web sign-in: PocketBase auth token in a cookie
   lib/files.ts         Streams protected PocketBase files to their owner
-  lib/requestLog.ts    Writes the request log
-  lib/limits.ts        Request size limits (MAX_UPLOAD_MB)
+  lib/requestLog.ts    Writes the request log and deletes old entries
+  lib/limits.ts        Size limits (MAX_UPLOAD_MB) and the limits set by environment variables
   lib/media.ts         Runs ffmpeg, ffprobe and magick; turns their failures into readable errors
   lib/transcribe.ts    Transcription with whisper.cpp; groups speech by screenshot
   lib/zip.ts           Streams a guide's files into a zip download
@@ -442,7 +546,7 @@ scripts/
   api-key.ts           CLI to create, list and revoke API keys
   migrate-from-sqlite.ts  One-off import from the SQLite version
 docker-compose.yml     The two services: pocketbase and app
-Dockerfile             App image (Bun + ffmpeg + ImageMagick + whisper.cpp)
+Dockerfile             App image (Bun + ffmpeg + ImageMagick + qpdf + whisper.cpp)
 .dockerignore          Keeps local data, models, docs and secrets out of the build context
 .env.example           Environment variables to copy into .env
 tsconfig.json          TypeScript settings
@@ -450,7 +554,8 @@ tsconfig.json          TypeScript settings
   getting-started.md   API walkthrough for users
   coolify-deployment.md  Deploying to Coolify
   azure-deployment.md  Deploying to Azure
-  file-upload.md       Proposal: direct uploads and a processing queue
+  file-upload.md       Proposal: direct uploads (the queue part is done)
+  recommendations.md   Suggested improvements and new features
 AGENTS.md              Notes for coding agents
 ```
 
@@ -464,16 +569,21 @@ recordings) and `node_modules/`.
 - Videos can be up to 512 MB (`MAX_UPLOAD_MB` in `src/lib/limits.ts`).
   Uploads are held in memory while they are received and stored: a 500 MB video
   peaked at about 1.5 GB. Give the app more memory before raising the limit. PocketBase's own limit is 2 GB per video.
-- Guides run as soon as they are uploaded, with no queue or limit on how many
-  run at once.
+- Guides are processed `MAX_CONCURRENT_GUIDES` at a time (default 1); the rest
+  wait in the queue. A guide may have at most `MAX_FRAMES` screenshots (default
+  2,000).
+- Rate limits, `?wait=true`, progress streams and webhook retries live in the
+  app's memory, so a restart resets the limits and drops pending webhook
+  retries.
 - A guide can't be deleted while it is still processing (`409`).
 - Transcription runs on the CPU. With `base.en` on 2 cores, a 20-second
   recording took about 3 seconds end to end; bigger models are slower. Guides made
   before transcription was added aren't transcribed retroactively.
 - Zips use the classic format without ZIP64, so a guide's files must total
   less than 4 GB.
-- Run one instance of the app per PocketBase: on startup it marks every
-  unfinished guide as failed.
+- Run one instance of the app per PocketBase. The queue isn't shared between
+  instances, so two would process the same guide, and on startup each one
+  requeues every guide that is processing.
 - API keys have no scopes or expiry; a key can do everything its owner can.
 - The Hono CLI (`hono request`) runs apps under Node, and this app needs Bun
   (`Bun.spawn`, `Bun.file`) and a running PocketBase.

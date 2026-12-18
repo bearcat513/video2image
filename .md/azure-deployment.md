@@ -21,12 +21,13 @@ A few properties of the app decide which Azure services fit:
 
 | Property | What it means on Azure |
 | --- | --- |
-| Guides are processed **in the background** after the upload returns `202` | The app must stay running between requests. Anything that scales to zero or unloads idle apps will kill guides mid-processing |
-| On startup the app **marks every unfinished guide as failed** | Run exactly one replica. Deployments that start the new version before stopping the old one can fail guides that were in progress |
+| Guides wait in a **queue** and are processed in the background after the upload returns `202` | The app must stay running between requests. Anything that scales to zero or unloads idle apps stops the queue (it picks up again on the next start) |
+| The queue lives in **one app process**, and on startup the app **requeues every guide that is processing** | Run exactly one replica. Deployments that start the new version before stopping the old one can process the same guide twice |
 | `ffmpeg`, ImageMagick and whisper.cpp are **CPU- and memory-heavy** | Give the app at least 2 vCPUs and 4 GiB. More if several people upload at once |
 | PocketBase uses **SQLite** | SQLite wants a local disk. Network file shares (Azure Files) work for a single writer, but are slower and riskier |
 | PocketBase's external file storage and backups speak **S3** | Azure Blob Storage is not S3-compatible, so on Azure the files normally stay on PocketBase's disk (see [Disk or Blob Storage?](#choosing-a-vm-size-and-disk)) |
-| `?wait=true` holds the request open until the guide is built | Azure's load balancers cut requests off after about 4 minutes. Upload without `wait` and poll for long videos |
+| `?wait=true` holds the request open until the guide is built | Azure's load balancers cut requests off after about 4 minutes. Upload without `wait` and follow `/events`, poll, or use a webhook for long videos |
+| The app sits **behind a proxy** in every option here | Set `TRUST_PROXY=true`, so the request log and sign-in rate limit see the client's IP, and `APP_URL`, for share links and webhooks |
 
 ## Choosing an option
 
@@ -196,6 +197,7 @@ cat > .env <<'EOF'
 PB_SUPERUSER_EMAIL=video2image@example.com
 PB_SUPERUSER_PASSWORD=<the password from "Before you start">
 APP_URL=https://video2image-xyz.westeurope.cloudapp.azure.com
+TRUST_PROXY=true
 DOMAIN=video2image-xyz.westeurope.cloudapp.azure.com
 EOF
 chmod 600 .env
@@ -305,11 +307,12 @@ public HTTPS ingress.
   PocketBase to a VM (the hybrid set-up under
   [Choosing an option](#choosing-an-option)).
 - **Requests time out after 240 seconds** at the Container Apps ingress. Don't
-  use `?wait=true` for long recordings; upload without it and poll
-  `GET /api/guides/:id`.
+  use `?wait=true` for long recordings; upload without it and follow
+  `GET /api/guides/:id/events`, poll `GET /api/guides/:id`, or use a webhook.
 - **Updates start the new revision before stopping the old one.** For a short
-  time two copies of the app run, and the new one marks guides the old one is
-  still processing as failed. Deploy when nobody is uploading.
+  time two copies of the app run, and the new one requeues guides the old one
+  is still processing, so both may work on them. Deploy when nobody is
+  uploading.
 - **Resources:** the Consumption profile allows up to 4 vCPUs and 8 GiB per
   replica. Use `--cpu 2 --memory 4Gi` or more for the app.
 
@@ -414,14 +417,17 @@ az containerapp create --resource-group $RG --name video-2-image \
              PB_SUPERUSER_PASSWORD=secretref:pb-password
 
 export FQDN=$(az containerapp show -g $RG -n video-2-image --query properties.configuration.ingress.fqdn -o tsv)
-az containerapp update -g $RG -n video-2-image --set-env-vars APP_URL=https://$FQDN
+az containerapp update -g $RG -n video-2-image --set-env-vars APP_URL=https://$FQDN TRUST_PROXY=true
 echo https://$FQDN
 ```
 
 - `POCKETBASE_URL=http://pocketbase`: apps in the same environment reach each
   other by name; internal ingress forwards port 80 to PocketBase's `8090`.
-- `APP_URL` lets the sign-in and upload forms pass the CSRF check behind
-  Container Apps' HTTPS ingress. If you add a custom domain, set it to that.
+- `APP_URL` gives share links and webhooks the right address, and lets the
+  sign-in and upload forms pass the CSRF check behind Container Apps' HTTPS
+  ingress. If you add a custom domain, set it to that.
+- `TRUST_PROXY=true`: the ingress sets `X-Forwarded-For`, so the app logs and
+  rate-limits the client's IP rather than the ingress's.
 - Container Apps ignores the image's `HEALTHCHECK`. The default probes (TCP on
   port 3000) are enough. If you add an HTTP readiness probe on `/health`, don't
   make it the liveness probe: `/health` also returns `503` while PocketBase is
@@ -499,12 +505,13 @@ Settings that matter:
 | Instance count | 1, autoscale off | The app must run as a single instance |
 | `WEBSITES_PORT` | `3000` | The port the container listens on |
 | `POCKETBASE_URL`, `PB_SUPERUSER_EMAIL`, `PB_SUPERUSER_PASSWORD` | As in Option B | Store the password as a Key Vault reference or a slot setting |
-| `APP_URL` | `https://<app>.azurewebsites.net` or your domain | CSRF check behind App Service's HTTPS front end |
+| `APP_URL` | `https://<app>.azurewebsites.net` or your domain | Share links, webhooks, and the CSRF check behind App Service's HTTPS front end |
+| `TRUST_PROXY` | `true` | The front end sets `X-Forwarded-For` (with the client's port, which the app removes) |
 | Health check path | `/health` | Optional |
 
 App Service ends requests after **230 seconds**, so don't use `?wait=true` for
 long videos. Avoid deployment-slot swaps while guides are processing: the
-swapped-in instance marks them as failed.
+swapped-in instance requeues them, so they start again from the beginning.
 
 ```sh
 az appservice plan create -g $RG -n v2i-plan --is-linux --sku P1v3
@@ -515,7 +522,7 @@ az webapp config set -g $RG -n video2image-<unique> --always-on true
 az webapp config appsettings set -g $RG -n video2image-<unique> --settings \
   WEBSITES_PORT=3000 POCKETBASE_URL=http://<pocketbase private address>:8090 \
   PB_SUPERUSER_EMAIL=... PB_SUPERUSER_PASSWORD=... \
-  APP_URL=https://video2image-<unique>.azurewebsites.net
+  APP_URL=https://video2image-<unique>.azurewebsites.net TRUST_PROXY=true
 ```
 
 The web app's managed identity needs the `AcrPull` role on the registry.
