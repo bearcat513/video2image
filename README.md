@@ -150,9 +150,9 @@ volume. If you don't need the PocketBase dashboard from outside the server,
 remove `pocketbase`'s `ports` entry, or bind it to `127.0.0.1:8090:8090`.
 
 The app's `Dockerfile` stores nothing on disk, so the app needs no volume.
-PocketBase holds all the data. [coolify-deployment.md](coolify-deployment.md)
+PocketBase holds all the data. [coolify-deployment.md](.md/coolify-deployment.md)
 covers deploying to [Coolify](https://coolify.io), with Compose or as two
-separate resources. [azure-deployment.md](azure-deployment.md) compares the
+separate resources. [azure-deployment.md](.md/azure-deployment.md) compares the
 options on Azure (a VM with Docker Compose, Container Apps, App Service) and
 walks through the first two.
 
@@ -402,7 +402,7 @@ curl -H "X-API-Key: $API_KEY" -OJ "http://localhost:3000/api/guides/<id>/transcr
 curl -H "X-API-Key: $API_KEY" -X DELETE http://localhost:3000/api/guides/<id>
 ```
 
-See [getting-started.md](getting-started.md) for a full walkthrough.
+See [getting-started.md](.md/getting-started.md) for a full walkthrough.
 
 ## Web UI
 
@@ -446,9 +446,11 @@ Dockerfile             App image (Bun + ffmpeg + ImageMagick + whisper.cpp)
 .dockerignore          Keeps local data, models, docs and secrets out of the build context
 .env.example           Environment variables to copy into .env
 tsconfig.json          TypeScript settings
-getting-started.md     API walkthrough for users
-coolify-deployment.md  Deploying to Coolify
-azure-deployment.md    Deploying to Azure
+.md/                    Docs
+  getting-started.md   API walkthrough for users
+  coolify-deployment.md  Deploying to Coolify
+  azure-deployment.md  Deploying to Azure
+  file-upload.md       Proposal: direct uploads and a processing queue
 AGENTS.md              Notes for coding agents
 ```
 

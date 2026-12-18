@@ -16,3 +16,4 @@ models
 testing-content
 pb_data
 *.log
+.md

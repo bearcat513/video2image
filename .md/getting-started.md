@@ -5,7 +5,7 @@ guide with the video-2-image API: get a key, upload a video, wait for it to
 finish, and download the result.
 
 For the full endpoint reference, deployment and configuration, see the
-[README](README.md).
+[README](../README.md).
 
 ## 1. Get the base URL and an API key
 
