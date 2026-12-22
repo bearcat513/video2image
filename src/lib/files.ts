@@ -5,12 +5,14 @@ import { HTTPException } from 'hono/http-exception'
 import type { Guide } from './guides'
 import { pb } from './pb'
 
-// Superuser file tokens are short-lived (a few minutes); reuse one for a minute
-let fileToken: { value: string; expires: number } | null = null
+// Superuser file tokens are short-lived (a few minutes); reuse one for a minute,
+// unless the app has signed in again since: that can invalidate them
+let fileToken: { value: string; expires: number; authToken: string } | null = null
 
 async function getFileToken(): Promise<string> {
-  if (!fileToken || fileToken.expires < Date.now()) {
-    fileToken = { value: await pb.files.getToken(), expires: Date.now() + 60_000 }
+  if (!fileToken || fileToken.expires < Date.now() || fileToken.authToken !== pb.authStore.token) {
+    const value = await pb.files.getToken()
+    fileToken = { value, expires: Date.now() + 60_000, authToken: pb.authStore.token }
   }
   return fileToken.value
 }

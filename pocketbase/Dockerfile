@@ -3,15 +3,15 @@
 
 FROM alpine:3
 
-# Bump to upgrade PocketBase: https://github.com/pocketbase/pocketbase/releases
-ARG PB_VERSION=0.40.6
+# Bump to upgrade PocketBase: https://ganigeorgiev.com/pocketbase/pocketbase/releases
+ARG PB_VERSION=0.43.3
 # Set by BuildKit: amd64 or arm64
 ARG TARGETARCH
 
 # ca-certificates: outgoing TLS (SMTP, S3 file storage, backups)
 RUN apk add --no-cache ca-certificates unzip wget
 
-ADD https://github.com/pocketbase/pocketbase/releases/download/v${PB_VERSION}/pocketbase_${PB_VERSION}_linux_${TARGETARCH}.zip /tmp/pb.zip
+ADD https://ganigeorgiev.com/meta/pocketbase/pocketbase/download/v${PB_VERSION}/pocketbase_${PB_VERSION}_linux_${TARGETARCH}.zip /tmp/pb.zip
 RUN unzip /tmp/pb.zip pocketbase -d /pb/ && rm /tmp/pb.zip
 
 COPY entrypoint.sh /pb/entrypoint.sh
