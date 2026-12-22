@@ -11,10 +11,11 @@ Built with [Hono](https://hono.dev) on [Bun](https://bun.sh), with
 storage. It has two interfaces:
 
 - **A web UI** (server-rendered with `hono/jsx`). Users sign in, upload
-  recordings, follow their progress, view and download guides, share them with
-  public read-only links, set up webhooks, and create or revoke their own API
-  keys.
-- **A REST API** under `/api`, protected by per-user API keys.
+  recordings, follow their progress, view and download guides, add details
+  and related files, share guides with public read-only links, set up webhooks,
+  manage their own API keys, and change their name and password.
+- **A REST API** under `/api`, protected by per-user API keys, with interactive
+  docs at `/docs`.
 
 Uploads are streamed to disk, wait in a queue and are processed one at a time,
 so memory use doesn't depend on how many people upload at once, or how much.
@@ -128,7 +129,8 @@ Or run PocketBase without Docker, and the app with `bun run dev:app`:
    ```
 
    On startup the app signs in to PocketBase and creates its collections
-   (`guides`, `api_keys`, `requests`) if they don't exist.
+   (`guides`, `api_keys`, `requests`, `share_links`, `webhooks`) if they don't
+   exist.
 4. **Open http://localhost:3000.** Sign in as the user from step 3, upload a
    recording, and create an API key under **API keys** to use the REST API.
 
@@ -185,9 +187,9 @@ remove `pocketbase`'s `ports` entry, or bind it to `127.0.0.1:8090:8090`.
 
 The app's `Dockerfile` stores nothing on disk, so the app needs no volume.
 Behind a reverse proxy, set `TRUST_PROXY=true` and `APP_URL` to the public URL.
-PocketBase holds all the data. [coolify-deployment.md](.md/coolify-deployment.md)
+PocketBase holds all the data. [coolify-deployment.md](notes/coolify-deployment.md)
 covers deploying to [Coolify](https://coolify.io), with Compose or as two
-separate resources. [azure-deployment.md](.md/azure-deployment.md) compares the
+separate resources. [azure-deployment.md](notes/azure-deployment.md) compares the
 options on Azure (a VM with Docker Compose, Container Apps, App Service) and
 walks through the first two.
 
@@ -278,8 +280,8 @@ description and tags. Share pages show the details read-only.
 The owner of a completed guide can create **share links** on its page, or with
 `POST /api/guides/:id/share-links`. A link opens a read-only page at
 `/s/<token>` that anyone can view without signing in: the screenshots, the
-transcript, and the PDF, zip and transcript downloads. The original video isn't
-available there. A link expires after 1, 7 (the default), 30 or 90 days, or
+transcript, the details and related files, and the PDF, zip and transcript
+downloads. The original video isn't available there. A link expires after 1, 7 (the default), 30 or 90 days, or
 never, and its owner can revoke it at any time. Deleting the guide deletes its
 links. Share pages ask search engines not to index them, and send no
 `Referer`, so the token doesn't leak to other sites.
@@ -348,8 +350,8 @@ refreshed as it is used. Form posts are protected against CSRF by Hono's
 `csrf()` middleware. Sign-in attempts are limited to `LOGIN_RATE_LIMIT` per IP
 address per minute (`429` after that).
 
-**REST API.** Every `/api/*` request except `GET /api` must carry an API key,
-in either header:
+**REST API.** Every `/api/*` request except `GET /api` and `GET /api/openapi.json`
+must carry an API key, in either header:
 
 ```
 Authorization: Bearer v2i_...
@@ -410,8 +412,8 @@ an API key (see [Authentication](#authentication)); without one they return
 Interactive API docs (Swagger UI) are at **`/docs`**, generated from the
 OpenAPI 3.1 spec at `/api/openapi.json`. Click **Authorize**, paste an API key,
 and try requests from the page. **Download openapi.json** saves the spec as a
-file. The spec comes from the same Zod schemas that
-validate requests (`@hono/zod-openapi`), so it can't drift from the code; it
+file. The page has the app's header and colors, and needs no sign-in. The spec
+comes from the same Zod schemas that validate requests (`@hono/zod-openapi`), so it can't drift from the code; it
 also works with client generators. Invalid input gets `400` with
 `{"error":"Validation failed","issues":[{"slot":"query","issues":[{"message":"…","path":"format"}]}]}`.
 
@@ -420,7 +422,7 @@ also works with client generators. Invalid input gets `400` with
 | GET | `/health` | Checks `ffmpeg`, `magick` and PocketBase (`503` if any is missing); also reports `qpdf` and transcription |
 | GET | `/api` | Lists the endpoints (no key needed) |
 | GET | `/api/openapi.json` | OpenAPI 3.1 spec (no key needed) |
-| GET | `/docs` | Swagger UI for the spec (no key needed) |
+| GET | `/docs` | Interactive docs for the spec, with a download button (no key needed) |
 | POST | `/api/guides` | Upload a video and queue a guide (see below) |
 | GET | `/api/guides` | Your guides, newest first: `?page=` (from 1), `?perPage=` (default 50, max 200), `?search=` (part of the name, description or a tag) |
 | GET | `/api/guides/:id` | A guide's status, progress or queue position, details, and links |
@@ -492,6 +494,9 @@ Example response:
     "text": "First, open the settings page. Next, click Export."
   },
   "webhook": { "url": null, "status": "delivered", "error": null },
+  "description": null,
+  "tags": [],
+  "files": [],
   "createdAt": "2026-12-16 10:00:00.000Z",
   "updatedAt": "2026-12-16 10:00:05.000Z",
   "links": {
@@ -546,7 +551,7 @@ curl -H "X-API-Key: $API_KEY" -OJ "http://localhost:3000/api/guides/<id>/transcr
 curl -H "X-API-Key: $API_KEY" -X DELETE http://localhost:3000/api/guides/<id>
 ```
 
-See [getting-started.md](.md/getting-started.md) for a full walkthrough.
+See [getting-started.md](notes/getting-started.md) for a full walkthrough.
 
 ## Web UI
 
@@ -558,6 +563,7 @@ See [getting-started.md](.md/getting-started.md) for a full walkthrough.
 | `/keys` | Create and revoke API keys, with full or read-only access and an optional expiry. A new key is shown once |
 | `/webhooks` | Set the default webhook URL, see or replace the signing secret, send a test event |
 | `/profile` | Your user record; change your name or password. Changing the password ends your other sessions |
+| `/docs` | The API docs, with the spec to download. No sign-in needed |
 | `/s/:token` | A guide shared with a link: read-only, no sign-in |
 | `/logout` | Sign out (a `POST`, from the profile menu in the header) |
 
@@ -570,12 +576,15 @@ src/
   middleware.ts        API key and session checks, request logging, the upload rate limit
   routes/guides.ts     /api/guides endpoints, input validation and OpenAPI schemas (@hono/zod-openapi)
   routes/docs.tsx      The API docs page (/docs)
+  routes/favicon.ts    The site icon
   routes/web.tsx       Web UI routes: sign in, guides, files, share links, API keys, webhooks, profile
   routes/share.tsx     Public share pages (/s/:token)
   routes/shared.ts     What the API, web UI and share pages have in common: uploads, retries, files, progress stream
-  views/layout.tsx     Page layout, styles, shared components
+  views/layout.tsx     Page layout, header, error page, shared components
+  views/styles.ts      The stylesheet, for light and dark mode
   views/docs.tsx       The API docs page: Swagger UI in the app's layout and colors
   views/pages.tsx      Pages (hono/jsx)
+  assets/              The site icon files
   lib/pb.ts            PocketBase client, signed in as a superuser
   lib/schema.ts        Creates the PocketBase collections on startup
   lib/guides.ts        Guide records and the processing steps
@@ -612,13 +621,14 @@ Dockerfile             App image (Bun + ffmpeg + ImageMagick + qpdf + whisper.cp
 tsconfig.json          TypeScript settings
 biome.json             Lint settings
 bunfig.toml            Test settings
-.md/                    Docs
+notes/                 All other docs
+  AGENTS.md            Notes for coding agents
   getting-started.md   API walkthrough for users
   coolify-deployment.md  Deploying to Coolify
   azure-deployment.md  Deploying to Azure
   file-upload.md       Proposal: direct uploads (the queue part is done)
   recommendations.md   Suggested improvements and new features
-AGENTS.md              Notes for coding agents
+  v2i_v2.md            Plan for a separate REST service for Copilot Studio
 ```
 
 Git-ignored, local only: `.env` (secrets), `models/` (the whisper model from

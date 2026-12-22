@@ -26,7 +26,7 @@ through the code. Finished items are summarized under
 | Other exports, image options | ⬜ Open |
 | CI | ⬜ Open |
 
-[`v2i_v2.md`](../v2i_v2.md) plans a separate, REST-only service for Copilot
+[`v2i_v2.md`](v2i_v2.md) plans a separate, REST-only service for Copilot
 Studio. Some of its parts now exist here and can be reused: leaving out repeated
 screenshots (`src/lib/changes.ts`), speech grouped by uneven screenshot times, and
 streaming the video to disk. Smaller images are in both plans too.
