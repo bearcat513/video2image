@@ -1,7 +1,7 @@
 import type { Context } from 'hono'
 import { createMiddleware } from 'hono/factory'
 import { HTTPException } from 'hono/http-exception'
-import { type ApiKey, verifyApiKey } from './lib/apiKeys'
+import { type ApiKey, keyAllows, verifyApiKey } from './lib/apiKeys'
 import { clientIp } from './lib/clientIp'
 import { UPLOAD_RATE_LIMIT } from './lib/limits'
 import { RateLimiter } from './lib/rateLimit'
@@ -33,10 +33,13 @@ export const requireApiKey = createMiddleware<AppEnv>(async (c, next) => {
   }
   const apiKey = await verifyApiKey(key)
   if (!apiKey) {
-    throw new HTTPException(401, { message: 'Invalid or revoked API key' })
+    throw new HTTPException(401, { message: 'Invalid, expired or revoked API key' })
   }
   c.set('apiKey', apiKey)
   c.set('userId', apiKey.user)
+  if (!keyAllows(apiKey, c.req.method)) {
+    throw new HTTPException(403, { message: 'This API key is read-only. Use a key with full access.' })
+  }
   await next()
 })
 

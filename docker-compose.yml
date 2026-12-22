@@ -31,6 +31,8 @@ services:
       # Transcription (whisper.cpp): CPU threads (default all) and spoken language (default en)
       WHISPER_THREADS: ${WHISPER_THREADS:-}
       WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-}
+      # A font for PDF captions in scripts DejaVu Sans lacks (a path inside the container)
+      PDF_FONT: ${PDF_FONT:-}
       # Behind a reverse proxy: true (or the number of proxies), to log the client's IP
       TRUST_PROXY: ${TRUST_PROXY:-}
       # Limits (see README → Configuration); empty = the defaults

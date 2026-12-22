@@ -86,9 +86,8 @@ measurement is about 3 seconds end to end for a 20-second recording on 2 cores
 with the `base.en` model, so 5–10 minute recordings finish in a minute or two.
 ImageMagick is capped at 256 MiB / 512 MiB by default and the speech model
 needs a few hundred MB, so two guides at once fit comfortably in 8 GiB; with
-4 GiB a large PDF plus transcription can run out of memory. Uploads are also held
-in memory while they are received and stored: allow about 1.5 GB for each 500 MB
-video being uploaded at the same time.
+4 GiB, two large ones at once can run out of memory. Uploads are streamed to disk,
+so they need little memory, but they do need free space in the temporary folder.
 
 | Size | vCPUs / RAM | Pick it when |
 | --- | --- | --- |
@@ -245,8 +244,14 @@ Encrypt certificate on the first request to your domain.
 
 ### 5. Create user accounts and an API key
 
-There's no public signup. Reach the PocketBase dashboard through an SSH tunnel
-(add `ports: ["127.0.0.1:8090:8090"]` under `pocketbase` in the override first,
+There's no public signup. Create each person's account on the VM, which prints a
+generated password:
+
+```sh
+docker compose exec app bun run scripts/user.ts create <user-email>
+```
+
+Or use the PocketBase dashboard, through an SSH tunnel (add `ports: ["127.0.0.1:8090:8090"]` under `pocketbase` in the override first,
 then `docker compose up -d`):
 
 ```sh
@@ -254,7 +259,7 @@ ssh -L 8090:127.0.0.1:8090 azureuser@video2image-xyz.westeurope.cloudapp.azure.c
 # then open http://localhost:8090/_/ and sign in as the superuser
 ```
 
-Create each person under **Collections → users → + New record**. They sign in
+There, add people under **Collections → users → + New record**. They sign in
 at `https://<your domain>/` and create API keys under **API keys**. Keys can
 also be managed on the VM:
 
@@ -445,9 +450,15 @@ az containerapp hostname bind -g $RG -n video-2-image --hostname video2image.exa
 
 ### 5. Create user accounts and an API key
 
-PocketBase has internal ingress only, so its dashboard isn't public. To create
-users, switch it to external ingress for a moment, open the dashboard, create
-each person under **Collections → users → + New record**, then switch it back:
+Create each person's account from the app's console, which prints a generated
+password:
+
+```sh
+az containerapp exec -g $RG -n video-2-image --command "bun run scripts/user.ts create <user-email>"
+```
+
+PocketBase has internal ingress only, so its dashboard isn't public. If you need
+it, switch to external ingress for a moment, then switch it back:
 
 ```sh
 az containerapp ingress update -g $RG -n pocketbase --type external

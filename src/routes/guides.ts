@@ -2,12 +2,13 @@ import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi'
 import type { Hook } from '@hono/zod-openapi'
 import { HTTPException } from 'hono/http-exception'
 import { publicOrigin } from '../lib/clientIp'
-import { getGuide, type Guide, listGuides, MAX_DESCRIPTION_LENGTH, MAX_TAG_LENGTH, MAX_TAGS } from '../lib/guides'
+import { frameTimes, getGuide, GUIDE_MODES, type Guide, listGuides, MAX_DESCRIPTION_LENGTH, MAX_TAG_LENGTH, MAX_TAGS } from '../lib/guides'
 import { MAX_FRAMES, MAX_RELATED_FILE_MB, MAX_RELATED_FILES, MAX_RELATED_UPLOAD_MB, MAX_UPLOAD_MB, UPLOAD_RATE_LIMIT } from '../lib/limits'
 import { presentGuide } from '../lib/present'
 import { queuePosition, queuePositions, waitForGuide } from '../lib/queue'
 import { createShareLink, isActive, listShareLinks, revokeShareLink, SHARE_EXPIRY_DAYS, type ShareLink, shareUrl } from '../lib/shareLinks'
 import { segmentsByFrame } from '../lib/transcribe'
+import type { ReceivedFile } from '../lib/upload'
 import type { AppEnv } from '../middleware'
 import {
   attachFiles,
@@ -27,16 +28,20 @@ import {
   transcriptResponse,
   updateDetails,
   videoResponse,
+  withRelatedFilesForm,
+  withVideoForm,
   zipResponse,
 } from './shared'
 
 /** Validation failures: `{ error: 'Validation failed', issues: [{ slot, issues: [{ message, path }] }] }`. */
 export const validationHook: Hook<unknown, AppEnv, string, unknown> = (result, c) => {
   if (result.success) return
-  const issues = result.error.issues.map(({ message, path }) =>
-    path.length ? { message, path: path.map(String).join('.') } : { message }
-  )
-  return c.json({ error: 'Validation failed', issues: [{ slot: result.target, issues }] }, 400)
+  return c.json(validationError(result.target, result.error), 400)
+}
+
+function validationError(slot: string, error: z.ZodError): z.infer<typeof ValidationErrorSchema> {
+  const issues = error.issues.map(({ message, path }) => (path.length ? { message, path: path.map(String).join('.') } : { message }))
+  return { error: 'Validation failed', issues: [{ slot, issues }] }
 }
 
 const app = new OpenAPIHono<AppEnv>({ defaultHook: validationHook })
@@ -51,16 +56,15 @@ const idParam = z.object({
 const queryBool = (fallback: boolean, description: string) =>
   z.stringbool().default(fallback).openapi({ type: 'boolean', default: fallback, description })
 
+/**
+ * The fields of an upload, checked after the form is received. The form isn't
+ * declared to the validator, which would read the whole video into memory;
+ * uploadBody describes it for the OpenAPI document.
+ */
 export const uploadSchema = z.object({
-  video: z
-    .instanceof(File, { message: 'video must be a file upload' })
-    .openapi({ type: 'string', format: 'binary', description: `The screen recording (any format ffmpeg reads), up to ${MAX_UPLOAD_MB} MB` }),
-  interval: z.coerce
-    .number()
-    .positive()
-    .max(3600)
-    .default(2)
-    .openapi({ type: 'number', description: 'Seconds between screenshots', example: 2 }),
+  video: z.custom<ReceivedFile>((v) => v !== undefined, { message: 'video must be a file upload' }),
+  interval: z.coerce.number().positive().max(3600).default(2),
+  mode: z.enum(GUIDE_MODES).default('interval'),
 })
 
 /** The API also takes a webhook URL for this guide only. */
@@ -70,16 +74,49 @@ const apiUploadSchema = uploadSchema.extend({
     .trim()
     .max(2000)
     .optional()
-    .transform((v) => v || undefined)
-    .openapi({
-      type: 'string',
+    .transform((v) => v || undefined),
+})
+
+const uploadBody = {
+  type: 'object' as const,
+  required: ['video'],
+  properties: {
+    video: {
+      type: 'string' as const,
+      format: 'binary',
+      description: `The screen recording (any format ffmpeg reads), up to ${MAX_UPLOAD_MB} MB`,
+    },
+    interval: {
+      type: 'number' as const,
+      exclusiveMinimum: 0,
+      maximum: 3600,
+      default: 2,
+      description: 'Seconds between screenshots',
+      example: 2,
+    },
+    mode: {
+      type: 'string' as const,
+      enum: [...GUIDE_MODES],
+      default: 'interval',
+      description: '`interval` keeps every screenshot; `changes` leaves out the ones where nothing changed since the last',
+    },
+    callbackUrl: {
+      type: 'string' as const,
       format: 'uri',
+      maxLength: 2000,
       description:
         "Where to POST the guide when it's completed or fails, instead of your default webhook. " +
         'Signed with your webhook secret (see the Webhooks page).',
       example: 'https://example.com/hooks/video-2-image',
-    }),
-})
+    },
+  },
+}
+
+const relatedFilesBody = {
+  type: 'object' as const,
+  required: ['files'],
+  properties: { files: { type: 'array' as const, items: { type: 'string' as const, format: 'binary' } } },
+}
 
 const ErrorSchema = z
   .object({ error: z.string().openapi({ example: 'Guide not found: a1b2c3d4e5f6g7h' }) })
@@ -127,6 +164,7 @@ const GuideSchema = z
     status: z.enum(['queued', 'processing', 'completed', 'failed']),
     videoName: z.string().openapi({ description: 'Original file name without extension' }),
     intervalSeconds: z.number(),
+    mode: z.enum(GUIDE_MODES).openapi({ description: 'interval: every screenshot is kept. changes: repeats are left out' }),
     durationSeconds: z.number().nullable().openapi({ description: 'Length of the video; null when unknown' }),
     width: z.number().int().nullable(),
     height: z.number().int().nullable(),
@@ -198,7 +236,8 @@ const error = (description: string) => json(ErrorSchema, description)
 
 const common = {
   400: json(ValidationErrorSchema, 'Invalid request'),
-  401: error('Missing, invalid or revoked API key'),
+  401: error('Missing, invalid, expired or revoked API key'),
+  403: error('The API key is read-only'),
 } as const
 const withGuide = { ...common, 404: error('Guide not found') } as const
 const rateLimited = error(`More than ${UPLOAD_RATE_LIMIT} uploads and retries in the last hour. See the Retry-After header`)
@@ -241,7 +280,7 @@ app.openapi(
       'Returns 202 with the queued guide: follow `links.events` for progress, poll `links.self`, or set a webhook. ' +
       'Add `?wait=true` to block until it finishes and get the final guide back.',
     request: {
-      body: { required: true, content: { 'multipart/form-data': { schema: apiUploadSchema } } },
+      body: { required: true, content: { 'multipart/form-data': { schema: uploadBody } } },
       query: z.object({ wait: queryBool(false, 'Block until the guide is finished') }),
     },
     responses: {
@@ -252,12 +291,18 @@ app.openapi(
       422: json(GuideSchema, 'Processing failed (with `?wait=true`)'),
       429: rateLimited,
       502: error('File storage rejected the upload'),
+      507: error('The server has no disk space left'),
       503: error('ffmpeg or ImageMagick is missing on the server, or PocketBase is unreachable'),
     },
   }),
   async (c) => {
-    const form = c.req.valid('form')
-    const guide = await startGuide(c.get('userId'), form.video, form.interval, form.callbackUrl)
+    const result = await withVideoForm(c, async ({ fields, files }) => {
+      const form = apiUploadSchema.safeParse({ ...fields, video: files[0] })
+      return form.success ? startGuide(c.get('userId'), form.data.video, form.data) : form.error
+    })
+    // The cast: zod-openapi doesn't match this to the 400 response declared above, though it has the same shape
+    if (result instanceof z.ZodError) return c.json(validationError('form', result), 400) as never
+    const guide = result
     c.header('Location', `/api/guides/${guide.id}`)
 
     if (c.req.valid('query').wait) {
@@ -401,6 +446,7 @@ app.openapi(
       200: binary(['application/zip'], 'The zip'),
       ...withGuide,
       409: error('The guide is not completed'),
+      413: error('The guide is over 4 GB, too large for a zip'),
     },
   }),
   async (c) => zipResponse(await findGuide(c.req.valid('param').id, c.get('userId')))
@@ -467,7 +513,8 @@ app.openapi(
   }),
   async (c) => {
     const guide = await findGuide(c.req.valid('param').id, c.get('userId'))
-    const speech = segmentsByFrame(guide.transcriptSegments ?? [], guide.frames.length, guide.interval)
+    const times = frameTimes(guide)
+    const speech = segmentsByFrame(guide.transcriptSegments ?? [], times)
     return c.json(
       {
         id: guide.id,
@@ -475,7 +522,7 @@ app.openapi(
         frames: guide.frames.map((name, i) => ({
           index: i + 1,
           name,
-          timestampSeconds: i * guide.interval,
+          timestampSeconds: times[i]!,
           transcript: speech[i]!.map((s) => s.text).join(' '),
           url: `/api/guides/${guide.id}/frames/${i + 1}`,
         })),
@@ -596,13 +643,7 @@ app.openapi(
       body: {
         required: true,
         content: {
-          'multipart/form-data': {
-            schema: z.object({
-              files: z
-                .union([z.instanceof(File), z.array(z.instanceof(File))], { message: 'files must be file uploads' })
-                .openapi({ type: 'array', items: { type: 'string', format: 'binary' } }),
-            }),
-          },
+          'multipart/form-data': { schema: relatedFilesBody },
         },
       },
     },
@@ -616,8 +657,8 @@ app.openapi(
   }),
   async (c) => {
     const guide = await findGuide(c.req.valid('param').id, c.get('userId'))
-    const { files } = c.req.valid('form')
-    const updated = await attachFiles(guide, c.get('userId'), Array.isArray(files) ? files : [files])
+    requireCompleted(guide, 'adding files is')
+    const updated = await withRelatedFilesForm(c, ({ files }) => attachFiles(guide, c.get('userId'), files))
     return c.json(presentGuide(updated), 201)
   }
 )

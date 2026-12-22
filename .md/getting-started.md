@@ -55,6 +55,10 @@ Send the video as `multipart/form-data` in the `video` field. The optional
 `MAX_FRAMES`). If a recording would make more, the upload is rejected with
 `400`, and the message says the smallest interval that works.
 
+Screen recordings mostly show a still screen. Add `mode=changes` to leave out
+the screenshots where nothing changed since the last one; the default,
+`mode=interval`, keeps them all.
+
 Uploads wait in a queue and are processed one at a time, in the order they
 arrive.
 
@@ -74,6 +78,7 @@ curl -H "Authorization: Bearer $V2I_KEY" \
   "status": "completed",
   "videoName": "recording",
   "intervalSeconds": 5,
+  "mode": "interval",
   "durationSeconds": 61.4,
   "width": 1920,
   "height": 1080,
@@ -341,7 +346,7 @@ await Bun.write('recording.pdf', pdf)
 Errors come back as JSON with an HTTP status:
 
 ```json
-{ "error": "Invalid or revoked API key" }
+{ "error": "Invalid, expired or revoked API key" }
 ```
 
 Invalid input (for example a missing `video` field or a negative `interval`)
@@ -354,7 +359,8 @@ returns `400` with the details:
 | Status | What it means | What to do |
 | --- | --- | --- |
 | `400` | Missing or invalid field, an empty file, a file that isn't a video, or a recording that would make too many screenshots | Read `error`: it says which, and for too many screenshots, the smallest interval that works |
-| `401` | Missing, invalid or revoked API key | Check the header and the key |
+| `401` | Missing, invalid, expired or revoked API key | Check the header and the key |
+| `403` | The API key is read-only | Use a key with full access |
 | `404` | No guide (or screenshot) with that id, it belongs to another user, or the guide has no transcript | Check the id; the guide may have been deleted. For transcripts, check `transcript.status` |
 | `409` | PDF, zip or share link requested before the guide finished; deleting a guide that is still processing; or retrying one that hasn't failed | Wait for `completed` or `failed` |
 | `413` / dropped connection | The upload is over the 512 MB limit, or over your storage quota | Use a shorter recording, compress it, or delete old guides |
@@ -372,10 +378,12 @@ own.
 ## Tips
 
 - **Choosing an interval.** `2` seconds suits fast click-through demos. For
-  slower walkthroughs, `5` to `10` keeps the PDF shorter. Each screenshot is a
-  full PDF page.
+  slower walkthroughs, `5` to `10` keeps the PDF shorter, and so does
+  `mode=changes`. Each screenshot is a full PDF page, with what was said under it.
 - **Keep uploads small.** Uploads are limited to 512 MB. To shrink a recording
   first: `ffmpeg -i in.mov -vcodec libx264 -crf 28 out.mp4`.
 - **Use HTTPS** in production, since the key is sent with every request.
+- **Give a key only what it needs.** A read-only key can list and download
+  guides but not upload, change or delete them, and a key can expire.
 - **One key per client**, so you can revoke one (on the **API keys** page)
   without affecting the others.

@@ -32,7 +32,7 @@ const user = await pb
   .getFirstListItem(pb.filter('email = {:email}', { email }))
   .catch((err) => {
     if (isNotFound(err)) {
-      console.error(`No PocketBase user with email ${email}. Create one in the dashboard first.`)
+      console.error(`No PocketBase user with email ${email}. Create one first: bun run user create <email>`)
       process.exit(1)
     }
     throw err

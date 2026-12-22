@@ -81,6 +81,7 @@ export async function startQueue(): Promise<void> {
       frames: [],
       pdf: null,
       transcript: [],
+      frameTimes: null,
       progress: null,
       sizeBytes: guide.videoBytes || 0,
     })

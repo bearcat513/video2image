@@ -3,11 +3,14 @@
 **Status:** the queue (part 2) is implemented: see `src/lib/queue.ts` and the
 README's *How it works*. So are three memory fixes from the table below:
 building the PDF in chunks joined with qpdf, sending files to PocketBase from
-disk, and transcribing after the PDF instead of at the same time. Direct uploads
-(part 1) are still a proposal.
+disk, and not transcribing while the PDF is built. Direct uploads (part 2) are
+still a proposal, but less pressing: since December 2026 the app streams uploads
+to disk (`src/lib/upload.ts`), so two 512 MB videos at once peak at about 170 MB
+of memory instead of about 1.5 GB each. Direct uploads would still save disk
+space, bandwidth and a pass through the app's proxy.
 
-Today every video passes through the app, which holds it in memory, and
-processing starts the moment an upload arrives. This plan changes both:
+The rest describes how things were before both changes, when every video was held
+in the app's memory and processing started the moment it arrived:
 
 1. **Direct uploads.** The browser or API client sends the video straight to
    S3-compatible storage with a presigned URL. The app never receives the bytes.

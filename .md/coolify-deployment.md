@@ -94,7 +94,8 @@ password). You'll need its email and password in step 4.
 ### Create user accounts
 
 There's no public signup. Create each person's account in the PocketBase
-dashboard under **Collections → users → + New record** (email and password).
+dashboard under **Collections → users → + New record** (email and password), or,
+once the app is running, in its terminal: `bun run user create <email>`.
 They then sign in to the video-2-image UI with those details.
 
 ## 2. Create the application
@@ -228,8 +229,8 @@ the PocketBase dashboard or API.
 
 ## Limits to know about
 
-- **Upload size:** videos can be up to 512 MB, and are held in memory while
-  they are received and stored (about 1.5 GB for a 500 MB video). A proxy in front may allow less (Cloudflare's free plan
+- **Upload size:** videos can be up to 512 MB. They are streamed to the app's
+  temporary folder, so they need disk space there rather than memory. A proxy in front may allow less (Cloudflare's free plan
   stops at 100 MB). Compress long recordings first, for example
   `ffmpeg -i in.mov -vcodec libx264 -crf 28 out.mp4`.
 - **Long requests:** `?wait=true` holds the connection open while the guide

@@ -1,6 +1,7 @@
-import type { FC } from 'hono/jsx'
-import type { ApiKey } from '../lib/apiKeys'
+import type { Child, FC } from 'hono/jsx'
+import { type ApiKey, KEY_EXPIRY_DAYS, keyStatus } from '../lib/apiKeys'
 import {
+  frameTimes,
   type Guide,
   type GuidePage as GuideList,
   isRunning,
@@ -45,7 +46,7 @@ export const LoginPage: FC<{ error?: string; email?: string; next?: string }> = 
           <button class="primary" type="submit">Sign in</button>
         </form>
       </div>
-      <p class="muted">Accounts are created by an administrator in the PocketBase dashboard.</p>
+      <p class="muted">Accounts are created by an administrator.</p>
     </div>
   </Layout>
 )
@@ -106,10 +107,17 @@ export const GuidesPage: FC<{
             Seconds between screenshots
             <input type="number" name="interval" value="2" min="0.1" max="3600" step="0.1" required />
           </label>
+          <label>
+            Keep
+            <select name="mode">
+              <option value="changes" selected>Only screenshots where something changed</option>
+              <option value="interval">Every screenshot</option>
+            </select>
+          </label>
           <button class="primary" type="submit">Upload</button>
         </form>
         <p class="muted" style="margin:12px 0 0">
-          A screenshot is taken every few seconds and the screenshots are combined into one PDF.
+          A screenshot is taken every few seconds, and the screenshots are combined into one PDF with what was said under each.
           Videos can be up to {MAX_UPLOAD_MB} MB.
           {storage ? ` You are using ${formatBytes(storage.used)} of your ${formatBytes(storage.quota)} of storage.` : ''}
         </p>
@@ -275,7 +283,7 @@ export const GuidePage: FC<{
           </div>
           <div>
             <span>Screenshot every</span>
-            {guide.interval} s
+            {guide.interval} s{guide.mode === 'changes' ? ', if it changed' : ''}
           </div>
           <div>
             <span>Screenshots</span>
@@ -328,7 +336,7 @@ export const GuidePage: FC<{
                 Download all (.zip)
               </a>
               <a class="button" href={`${base}/pdf?download=true`}>Download PDF</a>
-              <a class="button" href={`${base}/pdf`} target="_blank">View PDF</a>
+              <a class="button" href={`${base}/pdf`} target="_blank" rel="noopener">View PDF</a>
             </>
           ) : null}
           {!shared && guide.video ? <a class="button" href={`${base}/video`}>Download video</a> : null}
@@ -440,18 +448,19 @@ const tabsScript = `
 `
 
 const ScreenshotsPanel: FC<{ guide: Guide; base: string }> = ({ guide, base }) => {
-  const speech = segmentsByFrame(guide.transcriptSegments ?? [], guide.frames.length, guide.interval)
+  const times = frameTimes(guide)
+  const speech = segmentsByFrame(guide.transcriptSegments ?? [], times)
   return (
     <section class="panel" id="screenshots">
       <h2>Screenshots</h2>
       <div class="gallery">
         {guide.frames.map((_, i) => (
           <figure>
-            <a href={`${base}/frames/${i + 1}`} target="_blank">
+            <a href={`${base}/frames/${i + 1}`} target="_blank" rel="noopener">
               <img src={`${base}/frames/${i + 1}?thumb=true`} loading="lazy" alt={`Screenshot ${i + 1}`} />
             </a>
             <figcaption>
-              #{i + 1} · {formatSeconds(i * guide.interval)}
+              #{i + 1} · {formatSeconds(times[i]!)}
             </figcaption>
             {speech[i]!.length > 0 ? <p class="caption">{speech[i]!.map((s) => s.text).join(' ')}</p> : null}
           </figure>
@@ -650,7 +659,7 @@ function transcriptLabel(guide: Guide): string {
 
 const TranscriptPanel: FC<{ guide: Guide; base: string }> = ({ guide, base }) => {
   const segments = guide.transcriptSegments ?? []
-  let body
+  let body: Child
   switch (guide.transcriptStatus) {
     case 'completed':
       body =
@@ -735,11 +744,27 @@ export const KeysPage: FC<{
           Name
           <input type="text" name="name" required maxlength={100} placeholder="e.g. my-laptop" />
         </label>
+        <label>
+          Access
+          <select name="scope">
+            <option value="full" selected>Full</option>
+            <option value="read">Read-only</option>
+          </select>
+        </label>
+        <label>
+          Expires after
+          <select name="expiresInDays">
+            {KEY_EXPIRY_DAYS.map((d) => (
+              <option value={String(d)}>{expiryLabel(d)}</option>
+            ))}
+          </select>
+        </label>
         <button class="primary" type="submit">Create key</button>
       </form>
       <p class="muted" style="margin:12px 0 0">
         A key gives access to your guides through the <a href="/api">REST API</a>. Give each client its own
-        key so you can revoke one without affecting the others.
+        key so you can revoke one without affecting the others. A read-only key can list and download guides, but not
+        upload, change or delete them.
       </p>
     </section>
 
@@ -753,7 +778,9 @@ export const KeysPage: FC<{
             <tr>
               <th>Name</th>
               <th>Key</th>
+              <th>Access</th>
               <th>Created</th>
+              <th>Expires</th>
               <th>Last used</th>
               <th>Status</th>
               <th></th>
@@ -766,14 +793,16 @@ export const KeysPage: FC<{
                 <td>
                   <code>{k.prefix}…</code>
                 </td>
+                <td>{k.scope === 'read' ? 'Read-only' : 'Full'}</td>
                 <td class="muted">{formatDate(k.created)}</td>
+                <td class="muted">{k.expiresAt ? formatDate(k.expiresAt) : 'never'}</td>
                 <td class="muted">{k.lastUsedAt ? formatDate(k.lastUsedAt) : 'never'}</td>
                 <td>
-                  <StatusBadge status={k.revokedAt ? 'revoked' : 'active'} />
+                  <StatusBadge status={keyStatus(k)} />
                 </td>
                 <td>
                   <div class="actions">
-                    {k.revokedAt ? null : (
+                    {keyStatus(k) !== 'active' ? null : (
                       <form
                         class="inline"
                         method="post"

@@ -1,8 +1,9 @@
 # video-2-image
 
 Turn a screen recording into a process guide: the server takes a screenshot of
-the video every few seconds, combines them into a single PDF, and transcribes
-the narration with [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
+the video every few seconds, leaves out the repeats if you want, transcribes the
+narration with [whisper.cpp](https://github.com/ggml-org/whisper.cpp), and
+combines it all into a single PDF with what was said under each screenshot.
 Each guide can be downloaded as one zip.
 
 Built with [Hono](https://hono.dev) on [Bun](https://bun.sh), with
@@ -15,8 +16,8 @@ storage. It has two interfaces:
   keys.
 - **A REST API** under `/api`, protected by per-user API keys.
 
-Uploads wait in a queue and are processed one at a time, so memory use doesn't
-depend on how many people upload at once.
+Uploads are streamed to disk, wait in a queue and are processed one at a time,
+so memory use doesn't depend on how many people upload at once, or how much.
 
 ## Requirements
 
@@ -62,12 +63,14 @@ model, so none of this is needed with Docker Compose.
    ```
 
    `app` waits for `pocketbase` to be healthy, then creates its collections.
-3. **Create a user.** Open http://localhost:8090/_/, sign in as the superuser,
-   and add a record to **Collections → users** (email and password).
+3. **Create a user.** `bun run user:docker create you@example.com` prints a
+   generated password. (You can also add users in the PocketBase dashboard, under
+   **Collections → users**.)
 4. **Open http://localhost:3000** and sign in as that user.
 
 Change the host ports with `APP_PORT` and `PB_PORT` in `.env`. To upgrade
-PocketBase, change `PB_VERSION` in `pocketbase/Dockerfile` and run
+PocketBase, change `PB_VERSION` and the two checksums in `pocketbase/Dockerfile`
+(the build fails if the download doesn't match them) and run
 `bun run up` again.
 
 ### Scripts
@@ -83,8 +86,12 @@ PocketBase, change `PB_VERSION` in `pocketbase/Dockerfile` and run
 | `bun run start` | Run the app locally without hot reload |
 | `bun run api-key …` | Manage API keys from the command line (see [Authentication](#authentication)) |
 | `bun run api-key:docker …` | The same, inside the running `app` container |
+| `bun run user create <email> [password]` | Create an account for the web UI. Without a password, one is generated and printed |
+| `bun run user:docker …` | The same, inside the running `app` container |
 | `bun run whisper-model` | Download the speech model to `models/` for local development (skipped if it's there) |
 | `bun run migrate-sqlite …` | Import data from the SQLite version (see [Migrating](#migrating-from-the-sqlite-version)) |
+| `bun run check` | Type-check, lint and run the tests (see [Tests](#tests)) |
+| `bun run test:e2e` | The end-to-end tests, against a new PocketBase in Docker |
 
 ### Local development
 
@@ -100,35 +107,47 @@ bun run whisper-model   # once; transcription also needs whisper-cli (brew insta
 bun run dev
 ```
 
-Then create a user as in step 3 above, and open http://localhost:3000.
+Then create a user with `bun run user create you@example.com`, and open
+http://localhost:3000.
 
 Or run PocketBase without Docker, and the app with `bun run dev:app`:
 
 1. **Start PocketBase.** Download it from
    [pocketbase.io](https://pocketbase.io/docs/), then run `./pocketbase serve`.
    Open http://127.0.0.1:8090/_/ and create a superuser.
-2. **Create the app's superuser and a user.** In the PocketBase dashboard:
-   - Under **System → Superusers**, add a superuser for this app. You can reuse
-     the first one locally.
-   - Under **Collections → users**, add a user (email and password). That's
-     who signs in to the UI.
+2. **Create the app's superuser.** In the PocketBase dashboard, under
+   **System → Superusers**, add a superuser for this app. You can reuse the first
+   one locally.
 3. **Configure and start the app.**
 
    ```sh
    cp .env.example .env      # fill in PB_SUPERUSER_EMAIL and PB_SUPERUSER_PASSWORD
    bun install
+   bun run user create you@example.com   # who signs in to the UI
    bun run dev:app
    ```
 
    On startup the app signs in to PocketBase and creates its collections
    (`guides`, `api_keys`, `requests`) if they don't exist.
-4. **Open http://localhost:3000.** Sign in as the user from step 2, upload a
+4. **Open http://localhost:3000.** Sign in as the user from step 3, upload a
    recording, and create an API key under **API keys** to use the REST API.
 
 `GET /api` lists the endpoints, and `GET /health` tells you whether `ffmpeg`,
 `magick` and PocketBase are available. It also reports whether transcription is
 available, but it doesn't fail without it:
 `{"ok":true,"missing":[],"pocketbase":true,"qpdf":true,"transcription":{"available":true,"problem":null}}`.
+
+### Tests
+
+`bun run check` type-checks, lints (with [Biome](https://biomejs.dev)) and runs
+the unit and route tests. They need no PocketBase; the ones that make
+screenshots and PDFs are skipped without `ffmpeg` and `magick`.
+
+`bun run test:e2e` runs the real server against a new PocketBase container,
+which it removes afterwards: it creates a user and API keys, uploads a generated
+video, checks the results, and restarts the server while a webhook is waiting.
+It needs Docker, `ffmpeg` and `magick`, takes about 20 seconds, and doesn't touch
+the Compose stack.
 
 ### Configuration
 
@@ -143,6 +162,7 @@ available, but it doesn't fail without it:
 | `WHISPER_MODEL` | `models/ggml-base.en.bin` | The whisper.cpp model file (the Docker image sets `/app/models/ggml-base.en.bin`) |
 | `WHISPER_LANGUAGE` | `en` | Spoken language, or `auto` to detect it. `.en` models only do English |
 | `WHISPER_THREADS` | all CPUs (max 8) | CPU threads for transcription |
+| `PDF_FONT` | DejaVu Sans | A `.ttf` or `.otf` font for the captions in PDFs. The default covers Latin, Greek and Cyrillic; characters it doesn't have are left out, so set this for other scripts, such as Chinese or Japanese |
 | `APP_URL` | (unset) | The public URL, e.g. `https://video2image.example.com`. Used for share link URLs and the links in webhooks, and accepted as an origin by the CSRF check. Set it in production |
 | `TRUST_PROXY` | (unset) | Set to `true` behind a reverse proxy (Coolify, Traefik, nginx, Azure), or to the number of proxies in a row (e.g. `2` for Cloudflare in front of Coolify). The app then takes the client's IP from `X-Forwarded-For`, for the request log and sign-in rate limit. Leave it unset without a proxy: anyone could fake that header |
 | `MAX_CONCURRENT_GUIDES` | `1` | How many guides are processed at the same time. Each one runs ffmpeg, ImageMagick and whisper, so raise it only with plenty of memory and CPU |
@@ -189,7 +209,8 @@ requests.
 Each upload becomes a **guide**, a record in PocketBase's `guides` collection,
 and goes through these steps:
 
-1. **Check and store the upload.** `ffprobe` reads its length and size. An
+1. **Check and store the upload.** The video is streamed to a temporary file as
+   it arrives. `ffprobe` reads its length and size. An
    upload that isn't a video, would make more than `MAX_FRAMES` screenshots, or
    doesn't fit the owner's storage quota is rejected straight away with a
    message saying why. Otherwise the video is saved on the guide record, with
@@ -198,16 +219,21 @@ and goes through these steps:
    `processing`, and downloads its video to a temporary folder. It runs
    `MAX_CONCURRENT_GUIDES` guides at a time (default 1).
 3. **Extract screenshots.** `ffmpeg` saves one PNG every `interval` seconds
-   (`-vf fps=1/<interval>`).
-4. **Build the PDF.** `magick` turns every 20 screenshots into a PDF, and
-   `qpdf` joins them in order. ImageMagick holds every image of a call in
-   memory, so this keeps its memory use the same for any length of recording.
-5. **Save the screenshots**, straight from disk, 25 per request.
-6. **Transcribe.** `ffprobe` checks for an audio track, `ffmpeg` extracts it
+   (`fps=1/<interval>`). In `changes` mode, a screenshot is then dropped when it
+   looks the same as the last one kept (`src/lib/changes.ts`): less than 0.1% of
+   the picture is different, so the mouse pointer moving doesn't count, but a
+   menu opening or a line being typed does. Every screenshot's time is stored.
+4. **Transcribe.** `ffprobe` checks for an audio track, `ffmpeg` extracts it
    as 16 kHz mono WAV, and `whisper-cli` turns it into timed text (`.txt`,
-   `.srt`, `.vtt`, plus the segments as JSON). This runs after the PDF rather
-   than alongside it, so whisper and ImageMagick never need memory at the same
-   time.
+   `.srt`, `.vtt`, plus the segments as JSON).
+5. **Build the PDF.** `magick` turns every 20 screenshots into a PDF, each page
+   gets a caption with its number, its time and what was said (as real text, so
+   it can be searched and copied), and `qpdf` joins the parts in order.
+   ImageMagick holds every image of a call in memory, so this keeps its memory
+   use the same for any length of recording. This runs after the transcription
+   rather than alongside it, so whisper and ImageMagick never need memory at the
+   same time.
+6. **Save the screenshots**, straight from disk, 25 per request.
 7. **Save the PDF and transcript**, mark the guide `completed`, delete the
    temporary folder, and send the webhook if there is one.
 
@@ -219,8 +245,8 @@ live, and API clients can follow it as server-sent events
 Transcription never fails a guide. Its result is in `transcriptStatus`:
 `completed` (possibly with no speech), `no_audio`, or `failed` with
 `transcriptError` saying why. It's empty for guides made before transcription
-was added. In the UI each screenshot is captioned with the speech that starts
-between it and the next screenshot.
+was added. In the UI and the PDF, each screenshot is captioned with the speech
+that starts between it and the next screenshot.
 
 If a step fails, the guide becomes `failed` and keeps two things.
 `errorMessage` says which step failed, why, and what to try, for example
@@ -271,10 +297,11 @@ Requests are signed with the user's secret, shown on the Webhooks page:
 `<X-Webhook-Timestamp>.<raw body>`. The page shows how to check it. Other
 headers: `X-Webhook-Event`, and `X-Webhook-Id`, which stays the same on every
 retry of a delivery. Any `2xx` answer counts as delivered. Otherwise the
-delivery is retried after 10 seconds, 1 minute and 5 minutes. The outcome is
-saved on the guide (`webhook.status`: `pending`, `delivered` or `failed`).
+delivery is retried after 10 seconds, 1 minute and 5 minutes, also if the server
+restarts in between. The outcome is saved on the guide (`webhook.status`: `pending`, `delivered` or `failed`).
 Redirects aren't followed. URLs on localhost or private networks are refused
-unless `WEBHOOK_ALLOW_PRIVATE=true`. The page also has a **Send a test event**
+unless `WEBHOOK_ALLOW_PRIVATE=true`; the server connects to the address it
+checked, so a change in DNS can't get around that. The page also has a **Send a test event**
 button, which sends a `ping`.
 
 ### Zip downloads
@@ -285,15 +312,16 @@ A finished guide can be downloaded as one zip: `<name>/<name>.pdf`,
 The original video isn't included. The zip
 is built while it downloads, streaming each file from PocketBase in turn, so
 it uses almost no memory or disk. Files are stored without recompression,
-since PNG and PDF are compressed already.
+since PNG and PDF are compressed already. Guides whose files total 4 GB or more
+can't be downloaded as a zip (`413`).
 
 ### Data model (PocketBase)
 
 | Collection | Contents |
 | --- | --- |
-| `users` | PocketBase's built-in auth collection. Accounts are created by an admin in the dashboard; there is no public signup |
-| `guides` | `user`, `status`, `videoName`, `interval`, `frameCount`, `durationSeconds`, `width`, `height`, `videoBytes`, `sizeBytes`, `progress` (JSON: `step`, `done`, `total`), `errorMessage`, `errorDetails`, `transcriptStatus`, `transcriptSegments` (JSON: `start`, `end`, `text`), `transcriptError`, `transcriptDetails`, `callbackUrl`, `webhookStatus`, `webhookError`, `description`, `tags` (JSON: a list of strings), and five protected file fields: `video`, `frames` (one PNG per screenshot, with 480px thumbnails), `pdf`, `transcript` (`.txt`, `.srt`, `.vtt`) and `relatedFiles` (added by the owner) |
-| `api_keys` | `user`, `name`, `prefix` (first characters), `keyHash` (SHA-256, hidden), `lastUsedAt`, `revokedAt` |
+| `users` | PocketBase's built-in auth collection. Accounts are created by an admin, with `bun run user` or in the dashboard; there is no public signup |
+| `guides` | `user`, `status`, `videoName`, `interval`, `mode`, `frameCount`, `frameTimes` (JSON: seconds), `durationSeconds`, `width`, `height`, `videoBytes`, `sizeBytes`, `progress` (JSON: `step`, `done`, `total`), `errorMessage`, `errorDetails`, `transcriptStatus`, `transcriptSegments` (JSON: `start`, `end`, `text`), `transcriptError`, `transcriptDetails`, `callbackUrl`, `webhookStatus`, `webhookError`, `webhookDelivery` (JSON, while pending), `description`, `tags` (JSON: a list of strings), and five protected file fields: `video`, `frames` (one PNG per screenshot, with 480px thumbnails), `pdf`, `transcript` (`.txt`, `.srt`, `.vtt`) and `relatedFiles` (added by the owner) |
+| `api_keys` | `user`, `name`, `prefix` (first characters), `keyHash` (SHA-256, hidden), `scope` (`full` or `read`), `expiresAt`, `lastUsedAt`, `revokedAt` |
 | `requests` | The request log: `method`, `path`, `query`, `status`, `durationMs`, `apiKey`, `user`, `ip`, `userAgent`, `created` |
 | `share_links` | `user`, `guide`, `token` (hidden), `expiresAt`, `revokedAt`, `lastViewedAt` |
 | `webhooks` | One per user: `user`, `url` (the default webhook), `secret` (hidden) |
@@ -329,12 +357,14 @@ X-API-Key: v2i_...
 ```
 
 A key sees and manages only its owner's guides. Without a valid key the API
-returns `401`. A key's `lastUsedAt` is updated at most once a minute. Create and revoke keys on the **API keys** page, or from the
+returns `401`. A key can be **read-only** (only `GET` requests, `403` for others)
+and can **expire**; both are chosen when it's created. A key's `lastUsedAt` is updated at most once a minute. Create and revoke keys on the **API keys** page, or from the
 command line. With Compose, use `bun run api-key:docker` instead, to run it
 inside the `app` container:
 
 ```sh
 bun run api-key create <user-email> <name>   # prints a new key once
+                                             # optional: --read-only, --expires-days <n>
 bun run api-key list [user-email]            # id, owner, name, prefix, created, last used, status
 bun run api-key revoke <id>                  # the key stops working immediately
 ```
@@ -418,6 +448,7 @@ Send `multipart/form-data` with:
 | --- | --- | --- |
 | `video` | yes | The screen recording, up to 512 MB |
 | `interval` | no | Seconds between screenshots, default `2` (max `3600`) |
+| `mode` | no | `interval` (the default) keeps every screenshot; `changes` leaves out the ones where nothing changed since the last. The web UI selects `changes` |
 | `callbackUrl` | no | A webhook for this guide only, instead of your default one (see [Webhooks](#webhooks)) |
 
 Query parameter `wait=true` waits for the guide to finish, including any time
@@ -429,11 +460,13 @@ in the queue.
 | `201` | Finished (with `?wait=true`) |
 | `422` | Processing failed (with `?wait=true`); see `error` |
 | `400` | Missing or invalid fields; the file isn't a video; or it would make more than `MAX_FRAMES` screenshots (the message says the smallest interval that works) |
-| `401` | Missing, invalid or revoked API key |
+| `401` | Missing, invalid, expired or revoked API key |
+| `403` | The API key is read-only |
 | `413` | The video is larger than 512 MB, too large for storage, or over your storage quota |
 | `429` | More than `UPLOAD_RATE_LIMIT` uploads and retries in the last hour; `Retry-After` says when to try again |
 | `502` | File storage rejected the upload (for example S3 denied the write). The app logs PocketBase's answer, and PocketBase's own logs have the storage error |
 | `503` | `ffmpeg` or `magick` is not installed, or PocketBase is unreachable |
+| `507` | The server has no disk space left to receive the upload |
 
 Example response:
 
@@ -443,6 +476,7 @@ Example response:
   "status": "completed",
   "videoName": "My Recording",
   "intervalSeconds": 2,
+  "mode": "interval",
   "durationSeconds": 8.2,
   "width": 1920,
   "height": 1080,
@@ -520,7 +554,7 @@ See [getting-started.md](.md/getting-started.md) for a full walkthrough.
 | `/login` | Sign in |
 | `/` | Upload a recording; your guides, 25 per page, with search, progress and storage used (when there's a quota) |
 | `/guides/:id` | A guide: live progress or queue position while processing, errors with a **Retry** button, downloads (zip, PDF, transcript, video) and delete, then tabs for details (description, tags, related files), a screenshot gallery captioned with what was said, the transcript and share links. The URL hash opens a tab, e.g. `#details` |
-| `/keys` | Create and revoke API keys. A new key is shown once |
+| `/keys` | Create and revoke API keys, with full or read-only access and an optional expiry. A new key is shown once |
 | `/webhooks` | Set the default webhook URL, see or replace the signing secret, send a test event |
 | `/s/:token` | A guide shared with a link: read-only, no sign-in |
 | `/logout` | Sign out (a `POST`, from the button in the header) |
@@ -529,7 +563,8 @@ See [getting-started.md](.md/getting-started.md) for a full walkthrough.
 
 ```
 src/
-  index.ts             Hono app: startup, /health, /api, OpenAPI spec and /docs, error handling, mounts the routes
+  index.ts             Startup, and the Bun server config
+  app.ts               Hono app: /health, /api, OpenAPI spec and /docs, error handling, mounts the routes
   middleware.ts        API key and session checks, request logging, the upload rate limit
   routes/guides.ts     /api/guides endpoints, input validation and OpenAPI schemas (@hono/zod-openapi)
   routes/web.tsx       Web UI routes: sign in, guides, files, share links, API keys, webhooks
@@ -551,21 +586,28 @@ src/
   lib/session.ts       Web sign-in: PocketBase auth token in a cookie
   lib/files.ts         Streams protected PocketBase files to their owner
   lib/requestLog.ts    Writes the request log and deletes old entries
+  lib/upload.ts        Receives forms with files, streamed to a temporary folder
   lib/limits.ts        Size limits (MAX_UPLOAD_MB) and the limits set by environment variables
   lib/media.ts         Runs ffmpeg, ffprobe and magick; turns their failures into readable errors
+  lib/changes.ts       Finds the screenshots where something changed
+  lib/captions.ts      Adds captions to the PDF
   lib/transcribe.ts    Transcription with whisper.cpp; groups speech by screenshot
   lib/zip.ts           Streams a guide's files into a zip download
 pocketbase/
   Dockerfile           PocketBase image from the official release (PB_VERSION)
   entrypoint.sh        Creates the superuser from env vars, then starts PocketBase
 scripts/
+  user.ts              CLI to create users
   api-key.ts           CLI to create, list and revoke API keys
   migrate-from-sqlite.ts  One-off import from the SQLite version
+test/                  Unit and route tests, and end-to-end tests in test/e2e
 docker-compose.yml     The two services: pocketbase and app
 Dockerfile             App image (Bun + ffmpeg + ImageMagick + qpdf + whisper.cpp)
 .dockerignore          Keeps local data, models, docs and secrets out of the build context
 .env.example           Environment variables to copy into .env
 tsconfig.json          TypeScript settings
+biome.json             Lint settings
+bunfig.toml            Test settings
 .md/                    Docs
   getting-started.md   API walkthrough for users
   coolify-deployment.md  Deploying to Coolify
@@ -583,27 +625,29 @@ recordings) and `node_modules/`.
 ## Limits
 
 - Videos can be up to 512 MB (`MAX_UPLOAD_MB` in `src/lib/limits.ts`).
-  Uploads are held in memory while they are received and stored: a 500 MB video
-  peaked at about 1.5 GB. Give the app more memory before raising the limit. PocketBase's own limit is 2 GB per video.
+  Uploads are streamed to disk: two 512 MB videos at once peaked at about
+  170 MB of memory in the app. They need free space in the temporary folder.
+  PocketBase's own limit is 2 GB per video.
 - Guides are processed `MAX_CONCURRENT_GUIDES` at a time (default 1); the rest
   wait in the queue. A guide may have at most `MAX_FRAMES` screenshots (default
   2,000).
-- Rate limits, `?wait=true`, progress streams and webhook retries live in the
-  app's memory, so a restart resets the limits and drops pending webhook
-  retries.
+- Rate limits, `?wait=true` and progress streams live in the app's memory, so a
+  restart resets the limits.
 - A guide can't be deleted while it is still processing (`409`), and details
   can only be added once it is completed.
 - Related files: up to 20 per guide, 100 MB each and 250 MB per upload
-  (`MAX_RELATED_*` in `src/lib/limits.ts`). Like videos, they are held in
-  memory while they are received.
+  (`MAX_RELATED_*` in `src/lib/limits.ts`).
 - Transcription runs on the CPU. With `base.en` on 2 cores, a 20-second
   recording took about 3 seconds end to end; bigger models are slower. Guides made
   before transcription was added aren't transcribed retroactively.
 - Zips use the classic format without ZIP64, so a guide's files must total
-  less than 4 GB.
+  less than 4 GB. Larger guides are refused with a message.
+- `MAX_FRAMES` counts the screenshots before `changes` mode drops any.
+- PDFs made before captions were added don't get them.
 - Run one instance of the app per PocketBase. The queue isn't shared between
-  instances, so two would process the same guide, and on startup each one
+  instances, and neither is the order of updates: PocketBase writes back whole
+  records, so the app makes updates of the same record wait for each other
+  (`oneAtATime` in `src/lib/pb.ts`). Two instances would process the same guide, and on startup each one
   requeues every guide that is processing.
-- API keys have no scopes or expiry; a key can do everything its owner can.
 - The Hono CLI (`hono request`) runs apps under Node, and this app needs Bun
   (`Bun.spawn`, `Bun.file`) and a running PocketBase.

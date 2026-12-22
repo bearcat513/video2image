@@ -53,7 +53,7 @@ tr:last-child td { border-bottom: 0; }
 td.num { font-variant-numeric: tabular-nums; }
 .actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 99px; border: 1px solid currentColor; }
-.badge.completed { color: var(--ok); } .badge.failed, .badge.revoked { color: var(--danger); }
+.badge.completed { color: var(--ok); } .badge.failed, .badge.revoked, .badge.expired { color: var(--danger); }
 .badge.queued, .badge.processing { color: var(--warn); } .badge.active { color: var(--ok); }
 .notice { border-radius: 8px; padding: 12px 14px; margin-bottom: 20px; border: 1px solid var(--border); background: var(--panel); }
 .notice.error { border-color: var(--danger); }
@@ -114,10 +114,10 @@ button.link.danger { color: var(--danger); font-size: 13px; }
 export function formatDate(value: string): string {
   if (!value) return '—'
   const d = new Date(value.replace(' ', 'T'))
-  return Number.isNaN(d.getTime()) ? value : d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+  return Number.isNaN(d.getTime()) ? value : `${d.toISOString().slice(0, 16).replace('T', ' ')} UTC`
 }
 
-export const StatusBadge: FC<{ status: GuideStatus | 'active' | 'revoked' }> = ({ status }) => (
+export const StatusBadge: FC<{ status: GuideStatus | 'active' | 'revoked' | 'expired' }> = ({ status }) => (
   <span class={`badge ${status}`}>{status}</span>
 )
 

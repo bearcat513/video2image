@@ -66,7 +66,7 @@ export async function resolveShareLink(token: string): Promise<{ link: ShareLink
   }
   if (!isActive(link)) return null
   const guide = await getGuideById(link.guide)
-  if (!guide || guide.status !== 'completed') return null
+  if (guide?.status !== 'completed') return null
 
   // At most one write a minute per link, however many images the page loads
   if (!link.lastViewedAt || Date.now() - toDate(link.lastViewedAt).getTime() > 60_000) {

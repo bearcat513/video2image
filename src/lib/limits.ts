@@ -6,8 +6,8 @@ import { HTTPException } from 'hono/http-exception'
 const MB = 1024 * 1024
 
 /**
- * The largest video people can upload. Uploads are held in memory while they
- * are received and stored, at about 3 times their size (1.5 GB for 500 MB).
+ * The largest video people can upload. Uploads are streamed to disk (see
+ * upload.ts), so this affects disk space and processing time, not memory.
  */
 export const MAX_UPLOAD_MB = 512
 export const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * MB
@@ -24,11 +24,8 @@ const limit = (maxSize: number, message: string) =>
     },
   })
 
-/**
- * For the routes that accept a video. Use it after the sign-in or API key
- * check. The extra 1 MB leaves room for the other form fields.
- */
-export const uploadLimit = limit(MAX_UPLOAD_BYTES + MB, UPLOAD_TOO_LARGE)
+/** The largest upload request: 1 MB more than the video, for the other form fields. */
+export const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + MB
 
 /** Files people attach to a finished guide (notes, documents, images...). */
 export const MAX_RELATED_FILE_MB = 100
@@ -38,11 +35,12 @@ export const MAX_RELATED_FILES = 20
 /** The most related files sent in one request, in all. */
 export const MAX_RELATED_UPLOAD_MB = 250
 
-/** For the routes that attach related files to a guide. */
-export const relatedFilesLimit = limit(
-  MAX_RELATED_UPLOAD_MB * MB + MB,
-  `Too much at once: send at most ${MAX_RELATED_UPLOAD_MB} MB of files in one upload.`
-)
+export const MAX_RELATED_REQUEST_BYTES = MAX_RELATED_UPLOAD_MB * MB + MB
+export const RELATED_UPLOAD_TOO_LARGE = `Too much at once: send at most ${MAX_RELATED_UPLOAD_MB} MB of files in one upload.`
+
+/** The most a zip can hold without the ZIP64 extension, which zip.ts doesn't write. */
+export const MAX_ZIP_BYTES = 4 * 1024 * MB - 1
+export const MAX_ZIP_ENTRIES = 65_535
 
 /** For ordinary forms that anyone can post, such as sign-in. */
 export const formLimit = limit(MB, 'The request is too large.')

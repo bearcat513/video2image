@@ -9,17 +9,19 @@
 //   X-Webhook-Timestamp  Unix seconds
 //   X-Webhook-Signature  sha256=<hex HMAC-SHA256 of "<timestamp>.<body>" with the secret>
 //
-// Failed deliveries are retried after 10 s, 1 min and 5 min. Retries are kept
-// in memory, so a restart drops them.
+// Failed deliveries are retried after 10 s, 1 min and 5 min. The state of a
+// delivery is saved on the guide, so a restart picks it up again.
 //
 //   WEBHOOK_ALLOW_PRIVATE=true   allow URLs on private networks and localhost.
 //                                Off by default, so users can't reach services
 //                                inside the server's network (PocketBase, etc.).
 
 import { lookup } from 'node:dns/promises'
+import { type IncomingMessage, request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP } from 'node:net'
 import type { RecordModel } from 'pocketbase'
-import { type Guide, guides } from './guides'
+import { type Guide, guides, type WebhookDelivery } from './guides'
 import { isNotFound, pb } from './pb'
 import { APP_URL, presentGuide } from './present'
 
@@ -76,10 +78,15 @@ for (const [net, prefix] of [['::', 127], ['fc00::', 7], ['fe80::', 10], ['ff00:
   privateRanges.addSubnet(net, prefix, 'ipv6')
 }
 
-function isPrivateAddress(address: string): boolean {
-  // IPv4 written as IPv6, e.g. ::ffff:127.0.0.1
+export function isPrivateAddress(address: string): boolean {
+  // IPv4 written as IPv6: ::ffff:127.0.0.1, or ::ffff:7f00:1 as URLs write it
   const mapped = address.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i)?.[1]
   if (mapped) return privateRanges.check(mapped, 'ipv4')
+  const hex = address.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i)
+  if (hex) {
+    const [high, low] = [Number.parseInt(hex[1]!, 16), Number.parseInt(hex[2]!, 16)]
+    return privateRanges.check([high >> 8, high & 255, low >> 8, low & 255].join('.'), 'ipv4')
+  }
   return privateRanges.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4')
 }
 
@@ -97,15 +104,24 @@ export function webhookUrlProblem(raw: string): string | null {
   return null
 }
 
-/** Throws if the URL's host is on a private network (unless WEBHOOK_ALLOW_PRIVATE). */
-async function checkDestination(url: URL): Promise<void> {
-  if (ALLOW_PRIVATE) return
+interface Address {
+  address: string
+  family: number
+}
+
+/**
+ * The address to send a webhook to. Throws if the host is on a private network
+ * (unless WEBHOOK_ALLOW_PRIVATE).
+ */
+async function resolveDestination(url: URL): Promise<Address> {
   const host = url.hostname.replace(/^\[|\]$/g, '')
-  const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true })
-  if (addresses.length === 0) throw new Error(`${host} did not resolve to an address`)
-  if (addresses.some((a) => isPrivateAddress(a.address))) {
+  const addresses: Address[] = isIP(host) ? [{ address: host, family: isIP(host) }] : await lookup(host, { all: true })
+  const first = addresses[0]
+  if (!first) throw new Error(`${host} did not resolve to an address`)
+  if (!ALLOW_PRIVATE && addresses.some((a) => isPrivateAddress(a.address))) {
     throw new Error(`${host} is on a private network; webhooks can only be sent to public addresses`)
   }
+  return first
 }
 
 // ── Sending ────────────────────────────────────────────────────────────────
@@ -117,15 +133,57 @@ export function signWebhook(secret: string, timestamp: number, body: string): st
   return `sha256=${new Bun.CryptoHasher('sha256', secret).update(`${timestamp}.${body}`).digest('hex')}`
 }
 
+/**
+ * POST to a URL, connecting to `to` rather than looking the host up again: the
+ * answer could have changed since it was checked. The Host header and the TLS
+ * certificate check still use the URL's host. Returns the status; redirects
+ * aren't followed, since they could lead somewhere that wasn't checked.
+ */
+export function postTo(url: URL, to: Address, headers: Record<string, string>, body: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const send = url.protocol === 'https:' ? httpsRequest : httpRequest
+    const req = send(
+      url,
+      {
+        method: 'POST',
+        headers: { ...headers, 'Content-Length': String(Buffer.byteLength(body)) },
+        // A new connection each time: a pooled one could go to another address
+        agent: false,
+        lookup: (_host, options, callback) => {
+          if (options.all) callback(null, [to])
+          else callback(null, to.address, to.family)
+        },
+      },
+      (res: IncomingMessage) => {
+        clearTimeout(timer)
+        resolve(res.statusCode ?? 0)
+        // The answer's body isn't needed
+        res.on('error', () => {})
+        res.destroy()
+      }
+    )
+    const timer = setTimeout(() => {
+      reject(new Error(`no answer within ${TIMEOUT_MS / 1000} seconds`))
+      req.destroy()
+    }, TIMEOUT_MS)
+    req.on('error', (err) => {
+      clearTimeout(timer)
+      reject(err)
+    })
+    req.end(body)
+  })
+}
+
 /** One attempt. Returns null on success (any 2xx), or what went wrong. */
 async function deliverOnce(url: string, secret: string, id: string, event: WebhookEvent, body: string): Promise<string | null> {
   try {
     const target = new URL(url)
-    await checkDestination(target)
+    const address = await resolveDestination(target)
     const timestamp = Math.floor(Date.now() / 1000)
-    const res = await fetch(target, {
-      method: 'POST',
-      headers: {
+    const status = await postTo(
+      target,
+      address,
+      {
         'Content-Type': 'application/json',
         'User-Agent': 'video-2-image-webhook/1',
         'X-Webhook-Id': id,
@@ -133,17 +191,12 @@ async function deliverOnce(url: string, secret: string, id: string, event: Webho
         'X-Webhook-Timestamp': String(timestamp),
         'X-Webhook-Signature': signWebhook(secret, timestamp, body),
       },
-      body,
-      // A redirect could point somewhere checkDestination() didn't check
-      redirect: 'manual',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    })
-    await res.body?.cancel()
-    if (res.status >= 200 && res.status < 300) return null
-    if (res.status >= 300 && res.status < 400) return `the server answered with a redirect (${res.status}); redirects aren't followed`
-    return `the server answered ${res.status}`
+      body
+    )
+    if (status >= 200 && status < 300) return null
+    if (status >= 300 && status < 400) return `the server answered with a redirect (${status}); redirects aren't followed`
+    return `the server answered ${status}`
   } catch (err) {
-    if (err instanceof Error && err.name === 'TimeoutError') return `no answer within ${TIMEOUT_MS / 1000} seconds`
     return err instanceof Error ? err.message : String(err)
   }
 }
@@ -156,40 +209,79 @@ async function deliverOnce(url: string, secret: string, id: string, event: Webho
 export async function sendGuideWebhook(guide: Guide): Promise<void> {
   try {
     const settings = await getWebhookSettings(guide.user)
-    const url = guide.callbackUrl || settings?.url
-    if (!url || !settings) return
-
-    const event: WebhookEvent = guide.status === 'completed' ? 'guide.completed' : 'guide.failed'
-    const id = crypto.randomUUID()
-    const body = JSON.stringify({ id, event, createdAt: new Date().toISOString(), guide: presentGuide(guide, { origin: APP_URL }) })
-    const save = (fields: Partial<Guide>) =>
-      guides().update(guide.id, fields).catch((err) => console.error(`Saving webhook status for guide ${guide.id} failed`, err))
-
-    await save({ webhookStatus: 'pending', webhookError: '' })
-    let problem: string | null = null
-    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
-      if (attempt > 0) await Bun.sleep(RETRY_DELAYS_MS[attempt - 1]!)
-      // The guide may have been deleted (or retried) while waiting
-      if (attempt > 0 && !(await stillFinished(guide))) return
-      problem = await deliverOnce(url, settings.secret, id, event, body)
-      if (!problem) {
-        await save({ webhookStatus: 'delivered', webhookError: '' })
-        return
-      }
-      console.warn(`Webhook for guide ${guide.id} failed (attempt ${attempt + 1}): ${problem}`)
-    }
-    await save({ webhookStatus: 'failed', webhookError: `${problem}`.slice(0, 1000) })
+    if (!settings || !(guide.callbackUrl || settings.url)) return
+    const now = new Date().toISOString()
+    await deliver(guide, { id: crypto.randomUUID(), createdAt: now, attempts: 0, nextAttemptAt: now })
   } catch (err) {
     console.error(`Webhook for guide ${guide.id} failed`, err)
   }
 }
 
-async function stillFinished(guide: Guide): Promise<boolean> {
+/** On startup: carry on with the deliveries that a restart interrupted, each when its next attempt is due. */
+export async function resumeWebhooks(): Promise<void> {
+  const pending = await guides().getFullList({ filter: 'webhookStatus = "pending"' })
+  if (pending.length) console.log(`Resuming ${pending.length} webhook deliveries interrupted by a restart`)
+  for (const guide of pending) {
+    // Not awaited: they can take minutes. Without a saved delivery (from an older version), start over
+    if (!guide.webhookDelivery) void sendGuideWebhook(guide)
+    else void deliver(guide, guide.webhookDelivery).catch((err) => console.error(`Webhook for guide ${guide.id} failed`, err))
+  }
+}
+
+/** Make the attempts a delivery has left. */
+async function deliver(guide: Guide, delivery: WebhookDelivery): Promise<void> {
+  const save = (fields: Partial<Guide>) =>
+    guides()
+      .update(guide.id, fields)
+      .catch((err) => console.error(`Saving webhook status for guide ${guide.id} failed`, err))
+
+  const event: WebhookEvent = guide.status === 'completed' ? 'guide.completed' : 'guide.failed'
+  const body = JSON.stringify({
+    id: delivery.id,
+    event,
+    createdAt: delivery.createdAt,
+    guide: presentGuide(guide, { origin: APP_URL }),
+  })
+  if (delivery.attempts === 0) await save({ webhookStatus: 'pending', webhookError: '', webhookDelivery: delivery })
+
+  for (;;) {
+    const wait = new Date(delivery.nextAttemptAt).getTime() - Date.now()
+    if (wait > 0) await Bun.sleep(wait)
+    // The guide may have been deleted or retried, or the webhook changed, while waiting
+    if (delivery.attempts > 0 && !(await isCurrent(guide, delivery))) return
+    const settings = await getWebhookSettings(guide.user)
+    const url = guide.callbackUrl || settings?.url
+    if (!settings || !url) {
+      await save({ webhookStatus: '', webhookError: '', webhookDelivery: null })
+      return
+    }
+
+    const problem = await deliverOnce(url, settings.secret, delivery.id, event, body)
+    if (!problem) {
+      await save({ webhookStatus: 'delivered', webhookError: '', webhookDelivery: null })
+      return
+    }
+    const attempts = delivery.attempts + 1
+    console.warn(`Webhook for guide ${guide.id} failed (attempt ${attempts}): ${problem}`)
+    const delay = RETRY_DELAYS_MS[attempts - 1]
+    const webhookError = problem.slice(0, 1000)
+    if (delay === undefined) {
+      await save({ webhookStatus: 'failed', webhookError, webhookDelivery: null })
+      return
+    }
+    delivery = { ...delivery, attempts, nextAttemptAt: new Date(Date.now() + delay).toISOString() }
+    await save({ webhookError, webhookDelivery: delivery })
+  }
+}
+
+/** Whether this is still the delivery the guide is waiting for. */
+async function isCurrent(guide: Guide, delivery: WebhookDelivery): Promise<boolean> {
   try {
-    const now = await guides().getOne(guide.id, { fields: 'status' })
-    return now.status === guide.status
-  } catch {
-    return false
+    const now = await guides().getOne(guide.id, { fields: 'webhookDelivery' })
+    return now.webhookDelivery?.id === delivery.id
+  } catch (err) {
+    // Deleted: stop. Anything else (PocketBase restarting, for example): carry on
+    return !isNotFound(err)
   }
 }
 

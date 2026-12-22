@@ -9,9 +9,9 @@
 //   $TMPDIR/v2i-XXXXXX/
 //     input.<ext>       the video, downloaded from storage
 //     frames/           frame_0001.png, frame_0002.png, ...
+//     transcript/       audio.wav, transcript.{txt,srt,vtt,json} from whisper.cpp
 //     part_0001.pdf...  parts of the PDF, joined with qpdf
 //     guide.pdf         the combined process guide
-//     transcript/       audio.wav, transcript.{txt,srt,vtt,json} from whisper.cpp
 //
 // Files are sent to PocketBase straight from disk, not read into memory first.
 
@@ -22,9 +22,14 @@ import { ClientResponseError, type ListResult, type RecordModel } from 'pocketba
 import { publishGuide } from './events'
 import { openGuideFile, storedFileSize } from './files'
 import { MAX_FRAMES } from './limits'
-import { CommandError, expectedFrames, extractFrames, framesToPdf, type VideoInfo } from './media'
-import { isNotFound, pb } from './pb'
-import { type Segment, type Transcript, transcribe, type TranscriptStatus } from './transcribe'
+import { CommandError, expectedFrames, extractFrames, type Frame, framesToPdf, roundSeconds, type VideoInfo } from './media'
+import { type DiskFile, isNotFound, pb, sendFiles } from './pb'
+import { formatTimestamp, type Segment, segmentsByFrame, type Transcript, type TranscriptStatus, transcribe } from './transcribe'
+import { type ReceivedFile, safeExtension } from './upload'
+
+/** interval: a screenshot every N seconds. changes: the same, without the ones where nothing changed. */
+export const GUIDE_MODES = ['interval', 'changes'] as const
+export type GuideMode = (typeof GUIDE_MODES)[number]
 
 export type GuideStatus = 'queued' | 'processing' | 'completed' | 'failed'
 
@@ -35,12 +40,23 @@ export interface Progress {
   total: number
 }
 
+/** A webhook delivery in progress, saved so that a restart doesn't lose it. */
+export interface WebhookDelivery {
+  id: string
+  createdAt: string
+  /** Attempts made so far. */
+  attempts: number
+  nextAttemptAt: string
+}
+
 export interface Guide extends RecordModel {
   user: string
   status: GuideStatus
   videoName: string // original file name without extension
   interval: number // seconds between screenshots
+  mode: GuideMode | '' // '' for guides made before there was a choice: interval
   frameCount: number
+  frameTimes: number[] | null // each screenshot's time in seconds; null for older guides
   video: string // stored file names ('' when absent)
   frames: string[]
   pdf: string
@@ -60,6 +76,7 @@ export interface Guide extends RecordModel {
   callbackUrl: string
   webhookStatus: 'pending' | 'delivered' | 'failed' | ''
   webhookError: string
+  webhookDelivery: WebhookDelivery | null // while a webhook is being delivered
   // Added by the owner once the guide is completed
   description: string
   tags: string[] | null // null for guides that never had tags
@@ -75,6 +92,12 @@ const FRAME_BATCH = 25
 
 /** How often progress is saved to PocketBase. Listeners in this process get every update. */
 const PROGRESS_SAVE_MS = 1000
+
+/** Each screenshot's time in the video, in seconds. */
+export function frameTimes(guide: Pick<Guide, 'frames' | 'frameTimes' | 'interval'>): number[] {
+  const { frames, frameTimes: times, interval } = guide
+  return times?.length === frames.length ? times : frames.map((_, i) => roundSeconds(i * interval))
+}
 
 export const isRunning = (guide: Guide) => guide.status === 'queued' || guide.status === 'processing'
 
@@ -153,37 +176,42 @@ export function frameLimitProblem(durationSeconds: number | null, interval: numb
 
 export interface NewGuide {
   userId: string
-  /** The upload, already on disk. */
-  videoPath: string
-  /** The name the client gave the file. */
-  originalName: string
-  type: string
-  size: number
+  video: ReceivedFile
   info: VideoInfo
   interval: number
+  mode: GuideMode
   callbackUrl?: string
 }
 
+const recordsPath = '/api/collections/guides/records'
+
 /** Store an upload in a new guide record, queued for processing. */
 export function createGuide(g: NewGuide): Promise<Guide> {
-  const ext = extname(g.originalName).toLowerCase().replace(/[^.\w]/g, '') || '.mp4'
-  const videoName = safeName(g.originalName.slice(0, g.originalName.length - extname(g.originalName).length))
-  return guides().create(
-    fileForm([{ field: 'video', path: g.videoPath, name: `${videoName}${ext}`, type: g.type }], {
+  const { name, path, type, size } = g.video
+  const videoName = safeName(name.slice(0, name.length - extname(name).length))
+  return sendFiles<Guide>(
+    'POST',
+    recordsPath,
+    [{ field: 'video', path, name: `${videoName}${safeExtension(name) || '.mp4'}`, type }],
+    {
       user: g.userId,
       status: 'queued',
       videoName,
       interval: g.interval,
+      mode: g.mode,
       frameCount: 0,
       durationSeconds: g.info.durationSeconds ?? 0,
       width: g.info.width,
       height: g.info.height,
-      videoBytes: g.size,
-      sizeBytes: g.size,
+      videoBytes: size,
+      sizeBytes: size,
       callbackUrl: g.callbackUrl ?? '',
-    })
+    }
   )
 }
+
+const updateWithFiles = (guide: Guide, files: DiskFile[], fields?: object) =>
+  sendFiles<Guide>('PATCH', `${recordsPath}/${guide.id}`, files, fields)
 
 // ── Details added after processing ─────────────────────────────────────────
 
@@ -217,12 +245,13 @@ export function saveGuideDetails(guide: Guide, details: { description?: string; 
  * Attach files to a guide. Their size is added to the guide's storage, unless
  * the guide predates storage tracking (backfillGuideSizes counts them then).
  */
-export function addRelatedFiles(guide: Guide, files: File[]): Promise<Guide> {
-  const form = new FormData()
-  for (const f of files) form.append('relatedFiles+', f, f.name)
+export function addRelatedFiles(guide: Guide, files: ReceivedFile[]): Promise<Guide> {
   const bytes = files.reduce((sum, f) => sum + f.size, 0)
-  form.append('@jsonPayload', JSON.stringify(guide.sizeBytes ? { 'sizeBytes+': bytes } : {}))
-  return guides().update(guide.id, form)
+  return updateWithFiles(
+    guide,
+    files.map((f) => ({ field: 'relatedFiles+', path: f.path, name: f.name || 'file', type: f.type })),
+    guide.sizeBytes ? { 'sizeBytes+': bytes } : {}
+  )
 }
 
 /** Remove one of a guide's related files, by its stored name. */
@@ -254,24 +283,15 @@ export function resetForRetry(guide: Guide): Promise<Guide> {
     transcriptError: '',
     transcriptDetails: '',
     frameCount: 0,
+    frameTimes: null,
     sizeBytes: guide.videoBytes || 0,
     errorMessage: '',
     errorDetails: '',
     progress: null,
     webhookStatus: '',
     webhookError: '',
+    webhookDelivery: null,
   })
-}
-
-/**
- * Multipart form data for PocketBase: files are read from disk as they are
- * sent, and the other fields go in `@jsonPayload`.
- */
-function fileForm(files: { field: string; path: string; name: string; type: string }[], fields: object = {}): FormData {
-  const form = new FormData()
-  for (const f of files) form.append(f.field, Bun.file(f.path, { type: f.type }), f.name)
-  form.append('@jsonPayload', JSON.stringify(fields))
-  return form
 }
 
 /**
@@ -307,16 +327,18 @@ function progressReporter(guide: Guide) {
 
 /**
  * Process a guide the queue has marked "processing": download the video,
- * extract frames, build the PDF, transcribe, then store everything. Never
+ * extract frames, transcribe, build the PDF, then store everything. Never
  * throws; returns the guide as completed or failed.
  */
 export async function processGuide(guide: Guide): Promise<Guide> {
-  const work = await mkdtemp(join(tmpdir(), 'v2i-'))
+  let work: string | null = null
   const progress = progressReporter(guide)
   const report = progress.report
   // What is happening now, so a failure can say which step went wrong
-  let step = 'Downloading the video'
+  let step = 'Starting'
   try {
+    work = await mkdtemp(join(tmpdir(), 'v2i-'))
+    step = 'Downloading the video'
     if (!guide.video) throw new Error('the uploaded video is missing from storage, so the guide must be uploaded again.')
     report(step)
     const videoPath = join(work, `input${extname(guide.video) || '.mp4'}`)
@@ -332,9 +354,13 @@ export async function processGuide(guide: Guide): Promise<Guide> {
       const count = (await readdir(framesDir).catch(() => [])).length
       if (extracting) report('Extracting screenshots', count, Math.max(expected, count))
     }, 1000)
-    let frames: string[]
+    let frames: Frame[]
+    let extracted: number
     try {
-      frames = await extractFrames(videoPath, framesDir, guide.interval, MAX_FRAMES)
+      ;({ frames, extracted } = await extractFrames(videoPath, framesDir, guide.interval, {
+        maxFrames: MAX_FRAMES,
+        onlyChanges: guide.mode === 'changes',
+      }))
     } finally {
       extracting = false
       clearInterval(counting)
@@ -342,41 +368,47 @@ export async function processGuide(guide: Guide): Promise<Guide> {
     if (frames.length === 0) {
       throw new Error('ffmpeg found no frames to capture. The video may be empty or corrupted.')
     }
-    if (MAX_FRAMES > 0 && frames.length > MAX_FRAMES) {
+    if (MAX_FRAMES > 0 && extracted > MAX_FRAMES) {
       throw new Error(
         `the recording makes more than ${MAX_FRAMES.toLocaleString('en')} screenshots, the most a guide can have. ` +
           'Upload it again with a larger interval, or use a shorter recording.'
       )
     }
 
+    // Before the PDF, which shows what was said; not alongside it, so whisper
+    // and ImageMagick don't need memory at the same time
+    step = 'Transcribing the audio'
+    report(step)
+    const transcriptDir = join(work, 'transcript')
+    await mkdir(transcriptDir)
+    const transcript = await transcribe(videoPath, transcriptDir)
+
     step = 'Building the PDF'
     report(step, 0, frames.length)
     const pdfPath = join(work, 'guide.pdf')
-    await framesToPdf(framesDir, frames, pdfPath, work, (done) => report(step, done, frames.length))
+    const names = frames.map((f) => f.name)
+    const times = frames.map((f) => f.seconds)
+    const speech = segmentsByFrame(transcript.status === 'completed' ? transcript.segments : [], times)
+    const captions = times.map((t, i) => ({
+      heading: `${i + 1} · ${formatTimestamp(t)}`,
+      text: speech[i]!.map((s) => s.text).join(' '),
+    }))
+    await framesToPdf(framesDir, names, pdfPath, work, captions, (done) => report(step, done, frames.length))
 
     // Append the frames in batches ("frames+" adds to the field), in order
     step = 'Saving the screenshots'
     let bytes = guide.videoBytes || 0
-    for (let i = 0; i < frames.length; i += FRAME_BATCH) {
-      report(step, i, frames.length)
-      const batch = frames.slice(i, i + FRAME_BATCH).map((name) => ({
+    for (let i = 0; i < names.length; i += FRAME_BATCH) {
+      report(step, i, names.length)
+      const batch = names.slice(i, i + FRAME_BATCH).map((name) => ({
         field: 'frames+',
         path: join(framesDir, name),
         name,
         type: 'image/png',
       }))
       bytes += batch.reduce((sum, f) => sum + Bun.file(f.path).size, 0)
-      guide = await guides().update(guide.id, fileForm(batch))
+      guide = await updateWithFiles(guide, batch)
     }
-    // The screenshots are stored and the PDF is built: free the disk before transcribing
-    await rm(framesDir, { recursive: true, force: true })
-
-    // After the PDF, not alongside it, so whisper and ImageMagick don't need memory at the same time
-    step = 'Transcribing the audio'
-    report(step)
-    const transcriptDir = join(work, 'transcript')
-    await mkdir(transcriptDir)
-    const transcript = await transcribe(videoPath, transcriptDir)
 
     step = 'Saving the PDF and transcript'
     report(step)
@@ -389,18 +421,16 @@ export async function processGuide(guide: Guide): Promise<Guide> {
     }
     bytes += files.reduce((sum, f) => sum + Bun.file(f.path).size, 0)
     await progress.flush()
-    guide = await guides().update(
-      guide.id,
-      fileForm(files, {
-        ...transcriptFields(transcript),
-        frameCount: frames.length,
-        sizeBytes: bytes,
-        status: 'completed',
-        progress: null,
-        errorMessage: '',
-        errorDetails: '',
-      })
-    )
+    guide = await updateWithFiles(guide, files, {
+      ...transcriptFields(transcript),
+      frameCount: frames.length,
+      frameTimes: times,
+      sizeBytes: bytes,
+      status: 'completed',
+      progress: null,
+      errorMessage: '',
+      errorDetails: '',
+    })
   } catch (err) {
     const { message, details } = describeFailure(step, err)
     console.error(`Guide ${guide.id} failed: ${message}`)
@@ -417,7 +447,8 @@ export async function processGuide(guide: Guide): Promise<Guide> {
       guide = { ...guide, status: 'failed', progress: null, errorMessage: message.slice(0, 1000) }
     }
   } finally {
-    await rm(work, { recursive: true, force: true })
+    // Leftovers are also removed at startup
+    if (work) await rm(work, { recursive: true, force: true }).catch((err) => console.error(`Removing ${work} failed`, err))
   }
   return guide
 }
@@ -445,7 +476,7 @@ export function transcriptFile(guide: Guide, ext: 'txt' | 'srt' | 'vtt'): string
 }
 
 /** A message for users (what failed, and what to try) and technical details. */
-function describeFailure(step: string, err: unknown): { message: string; details: string } {
+export function describeFailure(step: string, err: unknown): { message: string; details: string } {
   // ffmpeg / ImageMagick: media.ts already wrote a full message
   if (err instanceof CommandError) return { message: err.message, details: err.stderr }
 

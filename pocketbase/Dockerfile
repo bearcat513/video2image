@@ -4,7 +4,10 @@
 FROM alpine:3
 
 # Bump to upgrade PocketBase: https://ganigeorgiev.com/pocketbase/pocketbase/releases
+# The checksums are in the release's checksums.txt (the linux_amd64 and linux_arm64 zips)
 ARG PB_VERSION=0.43.3
+ARG PB_SHA256_AMD64=9e34bd66faa6fbb972d17964f980a47947c1f1e8175edaecc9ad02845f07f607
+ARG PB_SHA256_ARM64=003b7f6a7046bd6643df71cb9f467e452b64c0a57294ba84f71966e409a7e366
 # Set by BuildKit: amd64 or arm64
 ARG TARGETARCH
 
@@ -12,6 +15,12 @@ ARG TARGETARCH
 RUN apk add --no-cache ca-certificates unzip wget
 
 ADD https://ganigeorgiev.com/meta/pocketbase/pocketbase/download/v${PB_VERSION}/pocketbase_${PB_VERSION}_linux_${TARGETARCH}.zip /tmp/pb.zip
+RUN case "$TARGETARCH" in \
+      amd64) sum="$PB_SHA256_AMD64" ;; \
+      arm64) sum="$PB_SHA256_ARM64" ;; \
+      *) echo "No checksum for $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && echo "$sum  /tmp/pb.zip" | sha256sum -c -
 RUN unzip /tmp/pb.zip pocketbase -d /pb/ && rm /tmp/pb.zip
 
 COPY entrypoint.sh /pb/entrypoint.sh

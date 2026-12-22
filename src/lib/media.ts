@@ -2,6 +2,8 @@
 
 import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { addCaptions, type Caption } from './captions'
+import { ChangeDetector, THUMB_HEIGHT, THUMB_WIDTH } from './changes'
 
 /** A command that failed. `message` is meant for users; `stderr` has the tool's own output. */
 export class CommandError extends Error {
@@ -31,14 +33,16 @@ interface RunOptions {
   /** What this step does, for error messages, e.g. "Building the PDF". */
   step: string
   env?: Record<string, string>
+  /** Gets the command's standard output, which is ignored otherwise. */
+  onStdout?: (chunk: Uint8Array) => void
 }
 
-export async function run(cmd: string[], { step, env }: RunOptions): Promise<void> {
+export async function run(cmd: string[], { step, env, onStdout }: RunOptions): Promise<void> {
   const tool = cmd[0]!
   let proc: ReturnType<typeof Bun.spawn>
   try {
     proc = Bun.spawn(cmd, {
-      stdout: 'ignore',
+      stdout: onStdout ? 'pipe' : 'ignore',
       stderr: 'pipe',
       env: env ? { ...process.env, ...env } : undefined,
     })
@@ -57,6 +61,7 @@ export async function run(cmd: string[], { step, env }: RunOptions): Promise<voi
   const [exitCode, stderr] = await Promise.all([
     proc.exited,
     new Response(proc.stderr as ReadableStream).text(),
+    onStdout ? readAll(proc.stdout as ReadableStream<Uint8Array>, onStdout) : undefined,
   ])
   if (exitCode !== 0) {
     const output = stderr.trim()
@@ -65,8 +70,12 @@ export async function run(cmd: string[], { step, env }: RunOptions): Promise<voi
   }
 }
 
+async function readAll(stream: ReadableStream<Uint8Array>, onChunk: (chunk: Uint8Array) => void): Promise<void> {
+  for await (const chunk of stream) onChunk(chunk)
+}
+
 /** Turn a failed command into a message that says what happened and what to try. */
-function explain(step: string, tool: string, exitCode: number, signal: string | null, stderr: string): string {
+export function explain(step: string, tool: string, exitCode: number, signal: string | null, stderr: string): string {
   const text = stderr.toLowerCase()
   const has = (...needles: string[]) => needles.some((n) => text.includes(n))
 
@@ -138,38 +147,55 @@ export function missingDependencies(): string[] {
   return missing
 }
 
+/** An extracted screenshot: its file name, and its time in the video. */
+export interface Frame {
+  name: string
+  seconds: number
+}
+
 /**
  * Step 2: extract one PNG every `intervalSeconds` seconds into `framesDir`.
- * With `maxFrames`, ffmpeg stops after one more than that, so the caller can
- * tell the limit was passed without extracting the whole video.
- * Returns the sorted frame file names.
+ * With `onlyChanges`, screenshots that look like the last one kept are deleted
+ * again. With `maxFrames`, ffmpeg stops after one more than that, so the
+ * caller can tell the limit was passed without extracting the whole video:
+ * `extracted` counts the screenshots before repeats were dropped.
  */
 export async function extractFrames(
   videoPath: string,
   framesDir: string,
   intervalSeconds: number,
-  maxFrames = 0
-): Promise<string[]> {
-  await run(
-    [
-      'ffmpeg',
-      '-hide_banner',
-      '-loglevel',
-      'warning',
-      '-y',
-      '-i',
-      videoPath,
-      '-vf',
-      `fps=1/${intervalSeconds}`,
-      '-fps_mode',
-      'vfr',
-      ...(maxFrames > 0 ? ['-frames:v', String(maxFrames + 1)] : []),
-      join(framesDir, 'frame_%04d.png'),
-    ],
-    { step: 'Extracting screenshots' }
-  )
-  return listFrames(framesDir)
+  { maxFrames = 0, onlyChanges = false }: { maxFrames?: number; onlyChanges?: boolean } = {}
+): Promise<{ frames: Frame[]; extracted: number }> {
+  const fps = `fps=1/${intervalSeconds}`
+  const limit = maxFrames > 0 ? ['-frames:v', String(maxFrames + 1)] : []
+  const png = ['-fps_mode', 'vfr', ...limit, join(framesDir, 'frame_%04d.png')]
+  const input = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y', '-i', videoPath]
+  const step = 'Extracting screenshots'
+
+  const changes = new ChangeDetector()
+  if (onlyChanges) {
+    // The same frames twice: full size as PNG files, and small and gray to standard output
+    const filter = `[0:v:0]${fps},split[full][small];[small]scale=${THUMB_WIDTH}:${THUMB_HEIGHT}:flags=area,format=gray[gray]`
+    const gray = ['-map', '[gray]', '-fps_mode', 'vfr', ...limit, '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1']
+    await run([...input, '-filter_complex', filter, '-map', '[full]', ...png, ...gray], {
+      step,
+      onStdout: (chunk) => changes.push(chunk),
+    })
+  } else {
+    await run([...input, '-vf', fps, ...png], { step })
+  }
+
+  const all = (await listFrames(framesDir)).map((name, i) => ({ name, seconds: roundSeconds(i * intervalSeconds) }))
+  // Keep everything if the two outputs don't match up: a repeat is better than a missing step
+  if (!onlyChanges || changes.count !== all.length) return { frames: all, extracted: all.length }
+
+  const kept = new Set(changes.kept)
+  for (const [i, frame] of all.entries()) if (!kept.has(i)) await rm(join(framesDir, frame.name), { force: true })
+  return { frames: all.filter((_, i) => kept.has(i)), extracted: all.length }
 }
+
+/** To the millisecond: 3 * 0.1 is 0.30000000000000004. */
+export const roundSeconds = (seconds: number) => Math.round(seconds * 1000) / 1000
 
 /** How many screenshots go into each part of the PDF. About 24 MB of memory each for 1080p. */
 const PDF_CHUNK = 20
@@ -183,21 +209,34 @@ export const hasQpdf = () => Bun.which('qpdf') !== null
  *
  * ImageMagick holds every image of one call in memory, so the frames are
  * turned into PDFs of PDF_CHUNK pages each, which qpdf then joins without
- * re-rendering them. `onProgress` gets the number of frames done so far.
+ * re-rendering them. Each page gets its caption under the screenshot.
+ * `onProgress` gets the number of frames done so far.
  */
 export async function framesToPdf(
   framesDir: string,
   frames: string[],
   pdfPath: string,
   tempDir: string,
+  captions: Caption[],
   onProgress?: (done: number) => void
 ): Promise<void> {
   const env = { MAGICK_MEMORY_LIMIT, MAGICK_MAP_LIMIT, MAGICK_TEMPORARY_PATH: tempDir }
-  const magick = (images: string[], out: string) =>
-    run(['magick', ...images.map((f) => join(framesDir, f)), `pdf:${out}`], { step: 'Building the PDF', env })
+  let captioned = true
+  const build = async (start: number, end: number, out: string) => {
+    const images = frames.slice(start, end).map((f) => join(framesDir, f))
+    await run(['magick', ...images, `pdf:${out}`], { step: 'Building the PDF', env })
+    if (!captioned) return
+    try {
+      await addCaptions(out, captions.slice(start, end))
+    } catch (err) {
+      // A guide without captions is better than none (PDF_FONT may be wrong, for example)
+      console.error('Adding captions to the PDF failed; the rest of it has none', err)
+      captioned = false
+    }
+  }
 
   if (frames.length <= PDF_CHUNK || !hasQpdf()) {
-    await magick(frames, pdfPath)
+    await build(0, frames.length, pdfPath)
     onProgress?.(frames.length)
     return
   }
@@ -205,7 +244,7 @@ export async function framesToPdf(
   const parts: string[] = []
   for (let i = 0; i < frames.length; i += PDF_CHUNK) {
     const part = join(tempDir, `part_${String(parts.length + 1).padStart(4, '0')}.pdf`)
-    await magick(frames.slice(i, i + PDF_CHUNK), part)
+    await build(i, i + PDF_CHUNK, part)
     parts.push(part)
     onProgress?.(Math.min(i + PDF_CHUNK, frames.length))
   }

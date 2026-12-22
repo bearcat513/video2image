@@ -1,12 +1,17 @@
 # AGENTS.md
 
-A [Hono](https://hono.dev) app running on Bun. The Hono app is in `src/index.ts`, whose default export is the Bun server config (`fetch`, request size limit, idle timeout); Bun serves it directly.
+A [Hono](https://hono.dev) app running on Bun. The Hono app is in `src/app.ts`. `src/index.ts` connects to PocketBase, starts the queue, and exports the Bun server config (`fetch`, request size limit, idle timeout); Bun serves it directly.
 
 ## Run
 
 - `bun install`
 - `bun run dev` starts the `pocketbase` Docker Compose service, then the server on http://localhost:3000 with hot reload. It is for humans; do not start it to check your work.
 - `bun run up` / `bun run down` start and stop the full Docker Compose stack (`pocketbase` + `app`). The app needs a running PocketBase and the `PB_SUPERUSER_*` variables from `.env` (see `.env.example`).
+
+## Check your work
+
+- `bun run check` type-checks, lints and runs the unit and route tests. Run it after every change.
+- `bun run test:e2e` runs the real server against a throwaway PocketBase container (needs Docker, about 20 seconds). Run it after changing uploads, processing, webhooks or the PocketBase schema.
 
 ## Hono CLI
 

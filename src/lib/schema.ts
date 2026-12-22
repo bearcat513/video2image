@@ -45,10 +45,13 @@ function definitions(usersId: string, apiKeysId: string, guidesId: string): Coll
         { name: 'status', type: 'select', required: true, maxSelect: 1, values: ['queued', 'processing', 'completed', 'failed'] },
         { name: 'videoName', type: 'text', required: true, max: 255 },
         { name: 'interval', type: 'number', required: true, min: 0.001, max: 3600 },
+        // How screenshots are picked; empty (older guides) means interval
+        { name: 'mode', type: 'select', maxSelect: 1, values: ['interval', 'changes'] },
         { name: 'frameCount', type: 'number', onlyInt: true, min: 0 },
         // Protected files need a file token, so they are only served through this app
         { name: 'video', type: 'file', maxSelect: 1, maxSize: 2048 * MB, protected: true },
         { name: 'frames', type: 'file', maxSelect: 100_000, maxSize: 50 * MB, protected: true, mimeTypes: ['image/png'], thumbs: ['480x0'] },
+        { name: 'frameTimes', type: 'json', maxSize: 2 * MB }, // number[]: each screenshot's time in seconds
         { name: 'pdf', type: 'file', maxSelect: 1, maxSize: 2048 * MB, protected: true, mimeTypes: ['application/pdf'] },
         { name: 'errorMessage', type: 'text', max: 1000 },
         { name: 'errorDetails', type: 'text', max: 10_000 },
@@ -71,6 +74,7 @@ function definitions(usersId: string, apiKeysId: string, guidesId: string): Coll
         { name: 'callbackUrl', type: 'text', max: 2000 },
         { name: 'webhookStatus', type: 'select', maxSelect: 1, values: ['pending', 'delivered', 'failed'] },
         { name: 'webhookError', type: 'text', max: 1000 },
+        { name: 'webhookDelivery', type: 'json', maxSize: 10_000 }, // while pending: { id, createdAt, attempts, nextAttemptAt }
         // Details the owner adds once the guide is completed
         { name: 'description', type: 'text', max: 5000 },
         { name: 'tags', type: 'json', maxSize: 10_000 }, // string[]
@@ -92,6 +96,9 @@ function definitions(usersId: string, apiKeysId: string, guidesId: string): Coll
         { name: 'name', type: 'text', required: true, max: 100 },
         { name: 'prefix', type: 'text', required: true, max: 20 },
         { name: 'keyHash', type: 'text', required: true, hidden: true, max: 64 },
+        // full: everything its owner can do. read: GET requests only. Empty (older keys) means full
+        { name: 'scope', type: 'select', maxSelect: 1, values: ['full', 'read'] },
+        { name: 'expiresAt', type: 'date' }, // '' = never
         { name: 'lastUsedAt', type: 'date' },
         { name: 'revokedAt', type: 'date' },
         ...timestamps,

@@ -89,14 +89,15 @@ export async function transcribe(videoPath: string, workDir: string): Promise<Tr
 }
 
 /**
- * Group segments by screenshot: each screenshot gets the speech that starts
- * between it and the next one (the last screenshot gets the rest).
+ * Group segments by screenshot, given each screenshot's time: each one gets the
+ * speech that starts between it and the next one (the last one gets the rest).
  */
-export function segmentsByFrame(segments: Segment[], frameCount: number, interval: number): Segment[][] {
-  const byFrame: Segment[][] = Array.from({ length: frameCount }, () => [])
-  if (frameCount === 0) return byFrame
-  for (const s of segments) {
-    const i = Math.min(Math.max(Math.floor(s.start / interval), 0), frameCount - 1)
+export function segmentsByFrame(segments: Segment[], times: number[]): Segment[][] {
+  const byFrame: Segment[][] = times.map(() => [])
+  if (times.length === 0) return byFrame
+  let i = 0
+  for (const s of [...segments].sort((a, b) => a.start - b.start)) {
+    while (i + 1 < times.length && times[i + 1]! <= s.start) i++
     byFrame[i]!.push(s)
   }
   return byFrame

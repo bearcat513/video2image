@@ -1,6 +1,6 @@
 // A guide as the API and webhooks show it.
 
-import { type Guide, type Progress, relatedFileLabel } from './guides'
+import { type Guide, type GuideMode, type Progress, relatedFileLabel } from './guides'
 
 /** The app's public URL, if set: used for links where there's no request to take it from (webhooks). */
 export const APP_URL = process.env.APP_URL?.trim().replace(/\/+$/, '') || ''
@@ -10,6 +10,7 @@ export interface PresentedGuide {
   status: Guide['status']
   videoName: string
   intervalSeconds: number
+  mode: GuideMode
   durationSeconds: number | null
   width: number | null
   height: number | null
@@ -48,6 +49,7 @@ export function presentGuide(guide: Guide, opts: { origin?: string; queuePositio
     status: guide.status,
     videoName: guide.videoName,
     intervalSeconds: guide.interval,
+    mode: guide.mode || 'interval',
     durationSeconds: guide.durationSeconds || null,
     width: guide.width || null,
     height: guide.height || null,

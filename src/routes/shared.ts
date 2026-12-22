@@ -3,14 +3,11 @@
 // file downloads and the progress stream. Each route only checks access and
 // reads its parameters.
 
-import { rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { extname, join } from 'node:path'
+import { z } from '@hono/zod-openapi'
 import type { Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { streamSSE } from 'hono/streaming'
 import { ClientResponseError } from 'pocketbase'
-import * as z from 'zod'
 import { onGuide, onQueueMoved } from '../lib/events'
 import { serveGuideFile } from '../lib/files'
 import {
@@ -20,6 +17,7 @@ import {
   frameLimitProblem,
   getGuideById,
   type Guide,
+  type GuideMode,
   isRunning,
   MAX_DESCRIPTION_LENGTH,
   MAX_TAG_LENGTH,
@@ -32,10 +30,21 @@ import {
   storageUsed,
   transcriptFile,
 } from '../lib/guides'
-import { formatBytes, MAX_RELATED_FILE_BYTES, MAX_RELATED_FILE_MB, MAX_RELATED_FILES, STORAGE_QUOTA_BYTES } from '../lib/limits'
-import { CommandError, missingDependencies, probeVideo } from '../lib/media'
+import {
+  formatBytes,
+  MAX_RELATED_FILE_BYTES,
+  MAX_RELATED_FILE_MB,
+  MAX_RELATED_FILES,
+  MAX_RELATED_REQUEST_BYTES,
+  MAX_UPLOAD_REQUEST_BYTES,
+  RELATED_UPLOAD_TOO_LARGE,
+  STORAGE_QUOTA_BYTES,
+  UPLOAD_TOO_LARGE,
+} from '../lib/limits'
+import { CommandError, missingDependencies, probeVideo, type VideoInfo } from '../lib/media'
 import { presentGuide } from '../lib/present'
 import { kickQueue, queuePosition } from '../lib/queue'
+import { type ReceivedFile, type ReceivedForm, receiveForm } from '../lib/upload'
 import { ensureWebhookSettings, webhookUrlProblem } from '../lib/webhooks'
 import { guideZipResponse } from '../lib/zip'
 
@@ -50,14 +59,42 @@ export const relatedFileName = z.string().regex(/^[\w.-]{1,255}$/, 'Invalid file
 /** A 1-based screenshot number in a URL. */
 export const frameIndex = z.coerce.number().int().min(1)
 
+// ── Receiving files ────────────────────────────────────────────────────────
+
+/** Receive a form with a video, pass it to `use`, then delete the temporary file. */
+export function withVideoForm<T>(c: Context, use: (form: ReceivedForm) => Promise<T>): Promise<T> {
+  return withForm(c, { field: 'video', maxFiles: 1, maxBytes: MAX_UPLOAD_REQUEST_BYTES, tooLarge: UPLOAD_TOO_LARGE }, use)
+}
+
+/** Receive a form with related files, pass it to `use`, then delete the temporary files. */
+export function withRelatedFilesForm<T>(c: Context, use: (form: ReceivedForm) => Promise<T>): Promise<T> {
+  return withForm(
+    c,
+    { field: 'files', maxFiles: MAX_RELATED_FILES, maxBytes: MAX_RELATED_REQUEST_BYTES, tooLarge: RELATED_UPLOAD_TOO_LARGE },
+    use
+  )
+}
+
+async function withForm<T>(
+  c: Context,
+  opts: Parameters<typeof receiveForm>[1],
+  use: (form: ReceivedForm) => Promise<T>
+): Promise<T> {
+  const form = await receiveForm(c, opts)
+  try {
+    return await use(form)
+  } finally {
+    await form.dispose()
+  }
+}
+
 // ── Starting and retrying ──────────────────────────────────────────────────
 
 /** Validate, store and queue an upload. Throws HTTPException with a message for users. */
 export async function startGuide(
   userId: string,
-  video: File,
-  interval: number,
-  callbackUrl?: string
+  video: ReceivedFile,
+  { interval, mode, callbackUrl }: { interval: number; mode: GuideMode; callbackUrl?: string }
 ): Promise<Guide> {
   const missing = missingDependencies()
   if (missing.length > 0) {
@@ -72,48 +109,30 @@ export async function startGuide(
 
   await checkQuota(userId, video.size, 'this video is')
 
-  // On disk, so ffprobe can read it and PocketBase gets it without another copy in memory
-  const ext = extname(video.name).toLowerCase().replace(/[^.\w]/g, '') || '.mp4'
-  const path = join(tmpdir(), `v2i-upload-${crypto.randomUUID()}${ext}`)
+  let info: VideoInfo
   try {
-    await Bun.write(path, video)
-
-    let info
-    try {
-      info = await probeVideo(path)
-    } catch (err) {
-      if (err instanceof CommandError) throw new HTTPException(400, { message: err.message })
-      throw err
-    }
-    const tooMany = frameLimitProblem(info.durationSeconds, interval)
-    if (tooMany) throw new HTTPException(400, { message: tooMany })
-
-    // The signing secret exists before the first webhook is sent, so it can be looked up in the UI
-    if (callbackUrl) await ensureWebhookSettings(userId)
-
-    let guide: Guide
-    try {
-      guide = await createGuide({
-        userId,
-        videoPath: path,
-        originalName: video.name,
-        type: video.type,
-        size: video.size,
-        info,
-        interval,
-        callbackUrl,
-      })
-    } catch (err) {
-      if (!(err instanceof ClientResponseError)) throw err
-      // The full error (PocketBase's own log has the storage backend's reason)
-      console.error('Saving the upload failed:', err.status, err.url, JSON.stringify(err.response))
-      throw uploadFailure(err, 'the video')
-    }
-    kickQueue()
-    return guide
-  } finally {
-    await rm(path, { force: true })
+    info = await probeVideo(video.path)
+  } catch (err) {
+    if (err instanceof CommandError) throw new HTTPException(400, { message: err.message })
+    throw err
   }
+  const tooMany = frameLimitProblem(info.durationSeconds, interval)
+  if (tooMany) throw new HTTPException(400, { message: tooMany })
+
+  // The signing secret exists before the first webhook is sent, so it can be looked up in the UI
+  if (callbackUrl) await ensureWebhookSettings(userId)
+
+  let guide: Guide
+  try {
+    guide = await createGuide({ userId, video, info, interval, mode, callbackUrl })
+  } catch (err) {
+    if (!(err instanceof ClientResponseError)) throw err
+    // The full error (PocketBase's own log has the storage backend's reason)
+    console.error('Saving the upload failed:', err.status, err.url, JSON.stringify(err.response))
+    throw uploadFailure(err, 'the video')
+  }
+  kickQueue()
+  return guide
 }
 
 /** Throws 413 if adding `bytes` would take the user over their storage quota. */
@@ -130,7 +149,7 @@ async function checkQuota(userId: string, bytes: number, what: string): Promise<
 }
 
 /** Turn PocketBase's answer to storing an upload into a status and a message for the user. */
-function uploadFailure(err: ClientResponseError, what: string): HTTPException {
+export function uploadFailure(err: ClientResponseError, what: string): HTTPException {
   if (err.status === 0) {
     return new HTTPException(503, { message: "Saving the upload failed: the server couldn't reach its database (PocketBase). Try again later." })
   }
@@ -200,7 +219,7 @@ export async function updateDetails(guide: Guide, input: DetailsInput): Promise<
 }
 
 /** Attach files to a completed guide. Empty file inputs are ignored. */
-export async function attachFiles(guide: Guide, userId: string, uploads: File[]): Promise<Guide> {
+export async function attachFiles(guide: Guide, userId: string, uploads: ReceivedFile[]): Promise<Guide> {
   requireCompleted(guide, 'adding files is')
   const files = uploads.filter((f) => f.name || f.size > 0)
   if (files.length === 0) throw new HTTPException(400, { message: 'Choose at least one file to add.' })

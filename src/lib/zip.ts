@@ -3,8 +3,10 @@
 // Entries are stored, not compressed: PNG and PDF are compressed already.
 
 import { Zip, ZipPassThrough } from 'fflate'
+import { HTTPException } from 'hono/http-exception'
 import { openGuideFile } from './files'
 import { type Guide, relatedFileLabel, transcriptFile } from './guides'
+import { formatBytes, MAX_ZIP_BYTES, MAX_ZIP_ENTRIES } from './limits'
 
 interface Entry {
   name: string
@@ -42,7 +44,7 @@ export function guideZipEntries(guide: Guide): Entry[] {
   return entries
 }
 
-function zipSafe(name: string): string {
+export function zipSafe(name: string): string {
   return name.replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'guide'
 }
 
@@ -97,11 +99,25 @@ export function zipStream(entries: Entry[], mtime = new Date()): ReadableStream<
   })
 }
 
+/** Why a guide can't be downloaded as a zip, or null. Guides from before storage was tracked have no size to check. */
+export function zipProblem(guide: Guide, entries: number): string | null {
+  // Everything but the video. Each entry also needs its name twice and about 100 bytes of headers
+  const bytes = (guide.sizeBytes || 0) - (guide.videoBytes || 0) + entries * 1000
+  if (bytes <= MAX_ZIP_BYTES && entries <= MAX_ZIP_ENTRIES) return null
+  return (
+    `This guide is too large for a zip: it has ${entries.toLocaleString('en')} files, ${formatBytes(bytes)} in all, ` +
+    `and a zip can hold ${formatBytes(MAX_ZIP_BYTES)}. Download the PDF, screenshots and transcript separately.`
+  )
+}
+
 /** The zip download response for a completed guide. */
 export function guideZipResponse(guide: Guide): Response {
+  const entries = guideZipEntries(guide)
+  const problem = zipProblem(guide, entries.length)
+  if (problem) throw new HTTPException(413, { message: problem })
   const name = `${zipSafe(guide.videoName)}.zip`
   const asciiName = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
-  return new Response(zipStream(guideZipEntries(guide), new Date(guide.updated.replace(' ', 'T'))), {
+  return new Response(zipStream(entries, new Date(guide.updated.replace(' ', 'T'))), {
     headers: {
       'Content-Type': 'application/zip',
       'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`,
