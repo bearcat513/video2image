@@ -19,18 +19,19 @@ import {
   MAX_UPLOAD_MB,
   UPLOAD_TOO_LARGE,
 } from '../lib/limits'
-import type { User } from '../lib/session'
+import { MAX_NAME_LENGTH, MIN_PASSWORD_LENGTH, type User } from '../lib/session'
 import { isActive, SHARE_EXPIRY_DAYS, type ShareLink } from '../lib/shareLinks'
 import { formatTimestamp, segmentsByFrame } from '../lib/transcribe'
 import type { WebhookSettings } from '../lib/webhooks'
-import { formatDate, Layout, Notice, StatusBadge } from './layout'
+import { Brand, formatDate, Layout, Notice, StatusBadge } from './layout'
 
 // ------------------------------------------------------------------ sign in
 
 export const LoginPage: FC<{ error?: string; email?: string; next?: string }> = ({ error, email, next }) => (
   <Layout title="Sign in">
     <div class="login">
-      <h1>Sign in to video-2-image</h1>
+      <Brand />
+      <h1>Sign in</h1>
       {error ? <Notice kind="error">{error}</Notice> : null}
       <div class="panel">
         <form method="post" action="/login">
@@ -46,7 +47,7 @@ export const LoginPage: FC<{ error?: string; email?: string; next?: string }> = 
           <button class="primary" type="submit">Sign in</button>
         </form>
       </div>
-      <p class="muted">Accounts are created by an administrator.</p>
+      <p class="hint">Accounts are created by an administrator.</p>
     </div>
   </Layout>
 )
@@ -91,32 +92,39 @@ export const GuidesPage: FC<{
 
       <section class="panel">
         <h2>Upload a screen recording</h2>
-        <form method="post" action="/guides" enctype="multipart/form-data" class="row">
+        <form method="post" action="/guides" enctype="multipart/form-data" class="upload">
           <label>
-            Video
+            Choose a video, or drop one here
             <input
+              class="drop"
               type="file"
               name="video"
               accept="video/*"
               required
+              // The input is the drop area, so dropping a file works without a script
+              ondragenter="this.classList.add('over')"
+              ondragleave="this.classList.remove('over')"
+              ondrop="this.classList.remove('over')"
               // Say so before the upload starts; the server checks again
               onchange={`this.setCustomValidity(this.files[0]?.size > ${MAX_UPLOAD_BYTES} ? ${JSON.stringify(UPLOAD_TOO_LARGE)} : ''); this.reportValidity()`}
             />
           </label>
-          <label>
-            Seconds between screenshots
-            <input type="number" name="interval" value="2" min="0.1" max="3600" step="0.1" required />
-          </label>
-          <label>
-            Keep
-            <select name="mode">
-              <option value="changes" selected>Only screenshots where something changed</option>
-              <option value="interval">Every screenshot</option>
-            </select>
-          </label>
-          <button class="primary" type="submit">Upload</button>
+          <div class="row">
+            <label>
+              Seconds between screenshots
+              <input type="number" name="interval" value="2" min="0.1" max="3600" step="0.1" required />
+            </label>
+            <label>
+              Screenshots to keep
+              <select name="mode">
+                <option value="changes" selected>Only screenshots where something changed</option>
+                <option value="interval">Every screenshot</option>
+              </select>
+            </label>
+            <button class="primary" type="submit">Upload</button>
+          </div>
         </form>
-        <p class="muted" style="margin:12px 0 0">
+        <p class="hint">
           A screenshot is taken every few seconds, and the screenshots are combined into one PDF with what was said under each.
           Videos can be up to {MAX_UPLOAD_MB} MB.
           {storage ? ` You are using ${formatBytes(storage.used)} of your ${formatBytes(storage.quota)} of storage.` : ''}
@@ -124,9 +132,9 @@ export const GuidesPage: FC<{
       </section>
 
       <section class="panel">
-        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px">
-          <h2 style="margin:0">Your guides</h2>
-          <form method="get" action="/" class="row" role="search">
+        <div class="panel-head">
+          <h2>Your guides</h2>
+          <form method="get" action="/" class="search" role="search">
             <input
               type="search"
               name="q"
@@ -139,51 +147,53 @@ export const GuidesPage: FC<{
           </form>
         </div>
         {guides.items.length === 0 ? (
-          <p class="muted">{search ? `No guides match “${search}”.` : 'No guides yet. Upload a recording to make one.'}</p>
+          <p class="empty">{search ? `No guides match “${search}”.` : 'No guides yet. Upload a recording to make one.'}</p>
         ) : (
           <>
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Status</th>
-                  <th>Length</th>
-                  <th>Screenshots</th>
-                  <th>Created</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {guides.items.map((g) => (
+            <div class="table-wrap">
+              <table>
+                <thead>
                   <tr>
-                    <td>
-                      <a href={`/guides/${g.id}`}>{g.videoName}</a>
-                      <Tags tags={g.tags} link />
-                    </td>
-                    <td>
-                      <StatusBadge status={g.status} />
-                      {isRunning(g) ? (
-                        <div class="muted small">{progressText(g, queuePositions.get(g.id) ?? null)}</div>
-                      ) : null}
-                    </td>
-                    <td class="num">{formatDuration(g.durationSeconds)}</td>
-                    <td class="num">{g.status === 'completed' ? g.frameCount : '—'}</td>
-                    <td class="muted">{formatDate(g.created)}</td>
-                    <td>
-                      <div class="actions">
-                        {g.status === 'completed' ? (
-                          <>
-                            <a class="button" href={`/guides/${g.id}/zip`} title="PDF, screenshots and transcript">Download zip</a>
-                            <a class="button" href={`/guides/${g.id}/pdf?download=true`}>PDF</a>
-                          </>
-                        ) : null}
-                        <a class="button" href={`/guides/${g.id}`}>Open</a>
-                      </div>
-                    </td>
+                    <th>Name</th>
+                    <th>Status</th>
+                    <th class="hide-sm">Length</th>
+                    <th class="hide-sm">Screenshots</th>
+                    <th class="hide-sm">Created</th>
+                    <th class="hide-sm"></th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {guides.items.map((g) => (
+                    <tr>
+                      <td>
+                        <a class="name" href={`/guides/${g.id}`}>{g.videoName}</a>
+                        <Tags tags={g.tags} link />
+                      </td>
+                      <td>
+                        <StatusBadge status={g.status} />
+                        {isRunning(g) ? (
+                          <div class="muted small">{progressText(g, queuePositions.get(g.id) ?? null)}</div>
+                        ) : null}
+                      </td>
+                      <td class="num hide-sm">{formatDuration(g.durationSeconds)}</td>
+                      <td class="num hide-sm">{g.status === 'completed' ? g.frameCount : '—'}</td>
+                      <td class="date hide-sm">{formatDate(g.created)}</td>
+                      <td class="hide-sm">
+                        <div class="actions">
+                          {g.status === 'completed' ? (
+                            <>
+                              <a class="button" href={`/guides/${g.id}/zip`} title="PDF, screenshots and transcript">Zip</a>
+                              <a class="button" href={`/guides/${g.id}/pdf?download=true`}>PDF</a>
+                            </>
+                          ) : null}
+                          <a class="button" href={`/guides/${g.id}`}>Open</a>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
             {guides.totalPages > 1 ? (
               <nav class="pager" aria-label="Pages">
                 {guides.page > 1 ? <a href={pageLink(guides.page - 1)}>← Newer</a> : null}
@@ -256,9 +266,7 @@ export const GuidePage: FC<{
       {shared ? (
         <p class="shared-banner">A process guide shared with you · video-2-image</p>
       ) : (
-        <p>
-          <a href="/">← All guides</a>
-        </p>
+        <a class="back" href="/">← All guides</a>
       )}
       <h1>{guide.videoName}</h1>
       {error ? <Notice kind="error">{error}</Notice> : null}
@@ -329,7 +337,7 @@ export const GuidePage: FC<{
           </Notice>
         ) : null}
 
-        <div class="actions" style="justify-content:flex-start">
+        <div class="actions start">
           {guide.status === 'completed' ? (
             <>
               <a class="button primary" href={`${base}/zip`} title="PDF, screenshots and transcript">
@@ -347,7 +355,7 @@ export const GuidePage: FC<{
           ) : null}
           {shared || running ? null : (
             <form
-              class="inline"
+              class="inline end"
               method="post"
               action={`${base}/delete`}
               onsubmit="return confirm('Delete this guide, all its files and its share links?')"
@@ -460,7 +468,7 @@ const ScreenshotsPanel: FC<{ guide: Guide; base: string }> = ({ guide, base }) =
               <img src={`${base}/frames/${i + 1}?thumb=true`} loading="lazy" alt={`Screenshot ${i + 1}`} />
             </a>
             <figcaption>
-              #{i + 1} · {formatSeconds(times[i]!)}
+              #{i + 1} <time>{formatSeconds(times[i]!)}</time>
             </figcaption>
             {speech[i]!.length > 0 ? <p class="caption">{speech[i]!.map((s) => s.text).join(' ')}</p> : null}
           </figure>
@@ -518,7 +526,7 @@ const DetailsPanel: FC<{ guide: Guide; base: string; shared?: boolean }> = ({ gu
         <Tags tags={tags} />
         {files.length > 0 ? (
           <>
-            <h3>Related files</h3>
+            <h3 class="subsection">Related files</h3>
             {fileList}
           </>
         ) : null}
@@ -552,11 +560,11 @@ const DetailsPanel: FC<{ guide: Guide; base: string; shared?: boolean }> = ({ gu
         </div>
       </form>
 
-      <h3>Related files</h3>
+      <h3 class="subsection">Related files</h3>
       {fileList ?? <p class="muted">No related files yet.</p>}
       {room > 0 ? (
-        <form method="post" action={`${base}/files`} enctype="multipart/form-data" class="row" style="margin-top:12px">
-          <label>
+        <form method="post" action={`${base}/files`} enctype="multipart/form-data" class="row">
+          <label class="grow">
             Add files
             <input
               type="file"
@@ -569,7 +577,7 @@ const DetailsPanel: FC<{ guide: Guide; base: string; shared?: boolean }> = ({ gu
           <button type="submit">Upload</button>
         </form>
       ) : null}
-      <p class="muted" style="margin:12px 0 0">
+      <p class="hint">
         Attach notes, documents or anything else that goes with this guide: up to {MAX_RELATED_FILES} files of{' '}
         {MAX_RELATED_FILE_MB} MB each. They are included in the zip, and people with a share link can see the
         description, tags and files.
@@ -601,44 +609,46 @@ const SharePanel: FC<{ guide: Guide; links: { link: ShareLink; url: string }[] }
         </label>
         <button type="submit">Create share link</button>
       </form>
-      <p class="muted" style="margin:12px 0 0">
+      <p class="hint">
         Anyone with a link can view the screenshots and transcript and download the PDF and zip, without signing in.
         They can't see the original video.
       </p>
       {active.length > 0 ? (
-        <table style="margin-top:14px">
-          <thead>
-            <tr>
-              <th>Link</th>
-              <th>Expires</th>
-              <th>Last viewed</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {active.map(({ link, url }) => (
+        <div class="table-wrap">
+          <table>
+            <thead>
               <tr>
-                <td>
-                  <code style="user-select:all;word-break:break-all">{url}</code>
-                </td>
-                <td class="muted">{link.expiresAt ? formatDate(link.expiresAt) : 'never'}</td>
-                <td class="muted">{link.lastViewedAt ? formatDate(link.lastViewedAt) : 'never'}</td>
-                <td>
-                  <div class="actions">
-                    <form
-                      class="inline"
-                      method="post"
-                      action={`/guides/${guide.id}/share/${link.id}/revoke`}
-                      onsubmit="return confirm('Revoke this link? It stops working immediately.')"
-                    >
-                      <button class="danger" type="submit">Revoke</button>
-                    </form>
-                  </div>
-                </td>
+                <th>Link</th>
+                <th>Expires</th>
+                <th>Last viewed</th>
+                <th></th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {active.map(({ link, url }) => (
+                <tr>
+                  <td>
+                    <code class="url">{url}</code>
+                  </td>
+                  <td class="date">{link.expiresAt ? formatDate(link.expiresAt) : 'never'}</td>
+                  <td class="date">{link.lastViewedAt ? formatDate(link.lastViewedAt) : 'never'}</td>
+                  <td>
+                    <div class="actions">
+                      <form
+                        class="inline"
+                        method="post"
+                        action={`/guides/${guide.id}/share/${link.id}/revoke`}
+                        onsubmit="return confirm('Revoke this link? It stops working immediately.')"
+                      >
+                        <button class="danger" type="submit">Revoke</button>
+                      </form>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       ) : null}
     </section>
   )
@@ -667,7 +677,7 @@ const TranscriptPanel: FC<{ guide: Guide; base: string }> = ({ guide, base }) =>
           <p class="muted">No speech was detected in the recording.</p>
         ) : (
           <>
-            <div class="actions" style="justify-content:flex-start;margin-bottom:14px">
+            <div class="actions start" style="margin-bottom:18px">
               <a class="button" href={`${base}/transcript/txt`}>Text (.txt)</a>
               <a class="button" href={`${base}/transcript/srt`}>Subtitles (.srt)</a>
               <a class="button" href={`${base}/transcript/vtt`}>WebVTT (.vtt)</a>
@@ -740,7 +750,7 @@ export const KeysPage: FC<{
     <section class="panel">
       <h2>Create a key</h2>
       <form method="post" action="/keys" class="row">
-        <label>
+        <label class="grow">
           Name
           <input type="text" name="name" required maxlength={100} placeholder="e.g. my-laptop" />
         </label>
@@ -761,7 +771,7 @@ export const KeysPage: FC<{
         </label>
         <button class="primary" type="submit">Create key</button>
       </form>
-      <p class="muted" style="margin:12px 0 0">
+      <p class="hint">
         A key gives access to your guides through the <a href="/api">REST API</a>. Give each client its own
         key so you can revoke one without affecting the others. A read-only key can list and download guides, but not
         upload, change or delete them.
@@ -771,53 +781,55 @@ export const KeysPage: FC<{
     <section class="panel">
       <h2>Your keys</h2>
       {keys.length === 0 ? (
-        <p class="muted">No API keys yet.</p>
+        <p class="empty">No API keys yet.</p>
       ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Key</th>
-              <th>Access</th>
-              <th>Created</th>
-              <th>Expires</th>
-              <th>Last used</th>
-              <th>Status</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {keys.map((k) => (
+        <div class="table-wrap">
+          <table>
+            <thead>
               <tr>
-                <td>{k.name}</td>
-                <td>
-                  <code>{k.prefix}…</code>
-                </td>
-                <td>{k.scope === 'read' ? 'Read-only' : 'Full'}</td>
-                <td class="muted">{formatDate(k.created)}</td>
-                <td class="muted">{k.expiresAt ? formatDate(k.expiresAt) : 'never'}</td>
-                <td class="muted">{k.lastUsedAt ? formatDate(k.lastUsedAt) : 'never'}</td>
-                <td>
-                  <StatusBadge status={keyStatus(k)} />
-                </td>
-                <td>
-                  <div class="actions">
-                    {keyStatus(k) !== 'active' ? null : (
-                      <form
-                        class="inline"
-                        method="post"
-                        action={`/keys/${k.id}/revoke`}
-                        onsubmit="return confirm('Revoke this key? Clients using it stop working immediately.')"
-                      >
-                        <button class="danger" type="submit">Revoke</button>
-                      </form>
-                    )}
-                  </div>
-                </td>
+                <th>Name</th>
+                <th>Key</th>
+                <th>Access</th>
+                <th>Created</th>
+                <th>Expires</th>
+                <th>Last used</th>
+                <th>Status</th>
+                <th></th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {keys.map((k) => (
+                <tr>
+                  <td>{k.name}</td>
+                  <td>
+                    <code>{k.prefix}…</code>
+                  </td>
+                  <td>{k.scope === 'read' ? 'Read-only' : 'Full'}</td>
+                  <td class="date">{formatDate(k.created)}</td>
+                  <td class="date">{k.expiresAt ? formatDate(k.expiresAt) : 'never'}</td>
+                  <td class="date">{k.lastUsedAt ? formatDate(k.lastUsedAt) : 'never'}</td>
+                  <td>
+                    <StatusBadge status={keyStatus(k)} />
+                  </td>
+                  <td>
+                    <div class="actions">
+                      {keyStatus(k) !== 'active' ? null : (
+                        <form
+                          class="inline"
+                          method="post"
+                          action={`/keys/${k.id}/revoke`}
+                          onsubmit="return confirm('Revoke this key? Clients using it stop working immediately.')"
+                        >
+                          <button class="danger" type="submit">Revoke</button>
+                        </form>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   </Layout>
@@ -849,16 +861,16 @@ export const WebhooksPage: FC<{
     <section class="panel">
       <h2>Default webhook</h2>
       <form method="post" action="/webhooks" class="row">
-        <label>
+        <label class="grow">
           URL
           <input type="url" name="url" value={settings?.url ?? ''} placeholder="https://example.com/hooks/video-2-image" maxlength={2000} />
         </label>
         <button class="primary" type="submit">Save</button>
       </form>
-      <form method="post" action="/webhooks/test" class="row" style="margin-top:10px">
+      <form method="post" action="/webhooks/test" class="row">
         <button type="submit" disabled={!settings?.url}>Send a test event</button>
       </form>
-      <p class="muted" style="margin:12px 0 0">
+      <p class="hint">
         When one of your guides is completed or fails, the server sends it as JSON in a POST request to this URL.
         An API upload can send its own <code>callbackUrl</code> instead. Failed deliveries are retried after 10 seconds,
         1 minute and 5 minutes. Leave the URL empty to turn the default webhook off.
@@ -883,13 +895,62 @@ export const WebhooksPage: FC<{
       ) : (
         <p class="muted">A secret is made when you save a URL, or when an API upload first uses <code>callbackUrl</code>.</p>
       )}
-      <p class="muted" style="margin:12px 0 8px">
+      <p class="hint">
         Every request has these headers: <code>X-Webhook-Event</code> (<code>guide.completed</code>,{' '}
         <code>guide.failed</code> or <code>ping</code>), <code>X-Webhook-Id</code> (the same on every retry),{' '}
         <code>X-Webhook-Timestamp</code> and <code>X-Webhook-Signature</code>. To check that a request came from this
         server, compute the signature yourself and compare:
       </p>
       <pre>{verifyExample}</pre>
+    </section>
+  </Layout>
+)
+
+// ------------------------------------------------------------------ profile
+
+export const ProfilePage: FC<{ user: User; notice?: { kind: 'error' | 'success'; text: string } }> = ({ user, notice }) => (
+  <Layout title="Profile" user={user} section="profile">
+    <h1>Profile</h1>
+    {notice ? <Notice kind={notice.kind}>{notice.text}</Notice> : null}
+
+    <section class="panel">
+      <h2>Your account</h2>
+      <div class="meta">
+        <div><span>Email</span><span>{user.email}</span></div>
+        <div><span>User ID</span><code>{user.id}</code></div>
+        <div><span>Email verified</span><span>{user.verified ? 'Yes' : 'No'}</span></div>
+        <div><span>Created</span><span>{formatDate(user.created)}</span></div>
+        <div><span>Last updated</span><span>{formatDate(user.updated)}</span></div>
+      </div>
+      <form method="post" action="/profile" class="profile-form">
+        <label>
+          Name
+          <input type="text" name="name" value={user.name ?? ''} maxlength={MAX_NAME_LENGTH} autocomplete="name" />
+        </label>
+        <button class="primary" type="submit">Save name</button>
+      </form>
+    </section>
+
+    <section class="panel">
+      <h2>Change password</h2>
+      <form method="post" action="/profile/password" class="profile-form">
+        {/* Tells password managers which account this is */}
+        <input type="email" value={user.email} autocomplete="username" readonly hidden />
+        <label>
+          Current password
+          <input type="password" name="currentPassword" required autocomplete="current-password" />
+        </label>
+        <label>
+          New password
+          <input type="password" name="password" required minlength={MIN_PASSWORD_LENGTH} autocomplete="new-password" />
+        </label>
+        <label>
+          Confirm new password
+          <input type="password" name="passwordConfirm" required minlength={MIN_PASSWORD_LENGTH} autocomplete="new-password" />
+        </label>
+        <button class="primary" type="submit">Change password</button>
+      </form>
+      <p class="hint">This signs you out everywhere else. API keys keep working.</p>
     </section>
   </Layout>
 )

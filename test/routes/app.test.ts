@@ -142,6 +142,18 @@ describe('share links', () => {
   })
 })
 
+describe('API docs', () => {
+  test('are public, link to the app and offer the spec as a download', async () => {
+    const res = await app.request('/docs', { headers: { Accept: 'text/html' } })
+    expect(res.status).toBe(200)
+    const html = await res.text()
+    expect(html).toContain('<a class="brand" href="/">')
+    expect(html).toContain('href="/login?next=%2Fdocs"')
+    expect(html).toContain('href="/api/openapi.json" download="openapi.json"')
+    expect((await app.request('/api/openapi.json')).status).toBe(200)
+  })
+})
+
 describe('web UI', () => {
   const login = (origin: string) =>
     app.request('/login', {
@@ -161,5 +173,10 @@ describe('web UI', () => {
   test('pages need a signed-in user', async () => {
     const res = await app.request('/', { headers: { Accept: 'text/html' } })
     expect([res.status, res.headers.get('Location')]).toEqual([302, '/login?next=%2F'])
+    const profile = await app.request('/profile', { headers: { Accept: 'text/html' } })
+    expect([profile.status, profile.headers.get('Location')]).toEqual([302, '/login?next=%2Fprofile'])
+    const change = (origin: string) => app.request('/profile/password', { method: 'POST', headers: { Origin: origin }, body: new URLSearchParams() })
+    expect((await change('https://evil.example')).status).toBe(403)
+    expect((await change('https://v2i.example.com')).status).toBe(401)
   })
 })

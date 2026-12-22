@@ -96,6 +96,7 @@ beforeAll(async () => {
     WEBHOOK_ALLOW_PRIVATE: 'true',
     APP_URL: base,
     UPLOAD_RATE_LIMIT: '0',
+    LOGIN_RATE_LIMIT: '0',
   }
 
   // Three still screens of 3 seconds, with a tone
@@ -184,6 +185,40 @@ test('the web UI: sign in, upload, and make a key', async () => {
   const webKey = made.match(/v2i_[\w-]{43}/)![0]
   expect((await api('', {}, webKey)).status).toBe(200)
   expect((await api('', { method: 'POST' }, webKey)).status).toBe(403)
+}, 60_000)
+
+test('the profile: change the name and password', async () => {
+  const email = 'profile@example.com'
+  const oldPassword = 'the-old-password'
+  const password = 'the-new-password'
+  await run(['bun', 'run', 'scripts/user.ts', 'create', email, oldPassword], env)
+  const post = (path: string, fields: Record<string, string>, cookie = '') =>
+    fetch(base + path, { method: 'POST', body: new URLSearchParams(fields), redirect: 'manual', headers: { Origin: base, Cookie: cookie } })
+  const cookieOf = (res: Response) => res.headers.getSetCookie().at(-1)!.split(';')[0]!
+  const profile = (cookie: string) => fetch(`${base}/profile`, { headers: { Cookie: cookie } })
+  const cookie = cookieOf(await post('/login', { email, password: oldPassword }))
+  await Bun.sleep(1100) // tokens made in the same second are identical
+  const otherCookie = cookieOf(await post('/login', { email, password: oldPassword }))
+  expect(await (await profile(cookie)).text()).toContain(email)
+
+  expect(await (await post('/profile', { name: ' Ada <L> ' }, cookie)).text()).toContain('Name saved.')
+  // Also in the other session, which was already verified
+  expect(await (await profile(otherCookie)).text()).toContain('<strong>Ada &lt;L&gt;</strong>')
+  expect((await post('/profile', { name: 'x'.repeat(256) }, cookie)).status).toBe(400)
+
+  const change = (currentPassword: string, passwordConfirm = password) =>
+    post('/profile/password', { currentPassword, password, passwordConfirm }, cookie)
+  expect(await (await change(oldPassword, 'something-else')).text()).toContain('do not match')
+  const wrong = await change('not-the-password')
+  expect([wrong.status, await wrong.text()]).toEqual([400, expect.stringContaining('current password is wrong')])
+
+  const changed = await change(oldPassword)
+  expect([changed.status, await changed.text()]).toEqual([200, expect.stringContaining('Password changed.')])
+  expect((await profile(cookieOf(changed))).status).toBe(200)
+  expect((await profile(cookie)).status).toBe(401)
+  expect((await profile(otherCookie)).status).toBe(401)
+  expect((await post('/login', { email, password: oldPassword })).status).toBe(401)
+  expect((await post('/login', { email, password })).status).toBe(303)
 }, 60_000)
 
 test('related files are stored, downloaded and removed', async () => {

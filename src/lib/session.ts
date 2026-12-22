@@ -3,13 +3,17 @@
 
 import type { Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
-import { getTokenPayload, type RecordModel } from 'pocketbase'
-import { newClient } from './pb'
+import { ClientResponseError, getTokenPayload, type RecordModel } from 'pocketbase'
+import { newClient, pb } from './pb'
 
 export interface User extends RecordModel {
   email: string
   name?: string
 }
+
+// The limits of PocketBase's own `users` collection
+export const MAX_NAME_LENGTH = 255
+export const MIN_PASSWORD_LENGTH = 8
 
 export const SESSION_COOKIE = 'v2i_session'
 
@@ -84,4 +88,38 @@ export async function currentUser(c: Context): Promise<User | null> {
     signOut(c)
     return null
   }
+}
+
+/** Change the name shown for a user. Returns the updated user. */
+export async function updateName(userId: string, name: string): Promise<User> {
+  const user = await pb.collection('users').update<User>(userId, { name })
+  // Every session of this user shows the new name right away
+  for (const v of verified.values()) if (v.user.id === userId) v.user = user
+  return user
+}
+
+/**
+ * Change a user's password, after checking the current one. PocketBase then
+ * rejects all of the user's tokens, so this session gets a new one.
+ * Returns what is wrong, or null when the password was changed.
+ */
+export async function changePassword(c: Context, user: User, current: string, password: string): Promise<string | null> {
+  try {
+    await newClient().collection('users').authWithPassword(user.email, current)
+  } catch (err) {
+    if (err instanceof ClientResponseError && err.status === 400) return 'The current password is wrong.'
+    throw err
+  }
+  try {
+    await pb.collection('users').update(user.id, { password, passwordConfirm: password })
+  } catch (err) {
+    // PocketBase's own rules, e.g. { password: { message: 'Must be at least 8 character(s)' } }
+    const problem = err instanceof ClientResponseError ? err.response?.data?.password?.message : undefined
+    if (problem) return `New password: ${problem}`
+    throw err
+  }
+  for (const [token, v] of verified) if (v.user.id === user.id) verified.delete(token)
+  // If this fails, the old cookie no longer works and the next page asks to sign in
+  await signIn(c, user.email, password)
+  return null
 }

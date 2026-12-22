@@ -1,7 +1,6 @@
 // The Hono app: public routes, the API and the web UI. index.ts starts it;
 // tests load it without a PocketBase connection.
 
-import { swaggerUI } from '@hono/swagger-ui'
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi'
 import type { Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
@@ -11,6 +10,7 @@ import { hasQpdf, missingDependencies } from './lib/media'
 import { pb } from './lib/pb'
 import { transcriptionUnavailable } from './lib/transcribe'
 import { type AppEnv, limitUploads, requireApiKey, trackRequests } from './middleware'
+import docs, { API_INFO, SPEC_PATH } from './routes/docs'
 import favicon from './routes/favicon'
 import guides, { validationHook } from './routes/guides'
 import share from './routes/share'
@@ -70,7 +70,7 @@ app.get('/api', (c) =>
       'Turn a screen recording into a process guide: screenshots every N seconds combined into a PDF.',
     auth: '/api/* requires an API key: Authorization: Bearer <key> or X-API-Key: <key>. Create keys at /keys.',
     docs: '/docs',
-    openapi: '/api/openapi.json',
+    openapi: SPEC_PATH,
     endpoints: {
       'GET /health': 'Check that ffmpeg and ImageMagick are available',
       'POST /api/guides': `multipart/form-data: video=<file, up to ${MAX_UPLOAD_MB} MB>, interval=<seconds, default 2>, mode=<interval or changes>, callbackUrl=<optional webhook URL>; ?wait=true to block`,
@@ -108,18 +108,13 @@ app.openAPIRegistry.registerComponent('securitySchemes', 'apiKeyHeader', {
   name: 'X-API-Key',
   description: 'The same API key, sent as `X-API-Key: <key>`',
 })
-app.doc31('/api/openapi.json', {
+app.doc31(SPEC_PATH, {
   openapi: '3.1.0',
-  info: {
-    title: 'video-2-image API',
-    version: '1.0.0',
-    description:
-      'Turn a screen recording into a process guide: screenshots every N seconds combined into a PDF, with an optional transcript.',
-  },
+  info: API_INFO,
   // Relative, so "Try it out" uses whatever host and scheme served the page (also behind a proxy)
   servers: [{ url: '/' }],
 })
-app.get('/docs', swaggerUI({ url: '/api/openapi.json', title: 'video-2-image API' }))
+app.route('/', docs)
 
 app.use('/api/*', requireApiKey)
 // Uploads and retries: the rate limit first, so a rejected upload isn't received

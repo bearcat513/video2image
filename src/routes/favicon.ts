@@ -10,7 +10,7 @@ const headers = (type: string) => ({ 'Content-Type': type, 'Cache-Control': 'pub
 const app = new Hono()
 
 app.get('/favicon.svg', (c) => c.body(svg, 200, headers('image/svg+xml')))
-// Browsers ask for this path on pages without an icon link, such as /docs
+// Browsers ask for this path on pages without an icon link
 app.get('/favicon.ico', (c) => c.body(ico, 200, headers('image/x-icon')))
 
 export default app

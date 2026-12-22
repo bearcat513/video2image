@@ -1,5 +1,5 @@
 // The web UI: sign in, upload recordings, manage guides, share links, API
-// keys and webhooks. Pages are rendered on the server with hono/jsx and use
+// keys, webhooks and the user's profile. Pages are rendered on the server with hono/jsx and use
 // plain HTML forms.
 
 import { Hono } from 'hono'
@@ -15,7 +15,7 @@ import { formLimit, LOGIN_RATE_LIMIT, STORAGE_QUOTA_BYTES } from '../lib/limits'
 import { APP_URL } from '../lib/present'
 import { queuePosition, queuePositions } from '../lib/queue'
 import { RateLimiter } from '../lib/rateLimit'
-import { signIn, signOut } from '../lib/session'
+import { changePassword, MAX_NAME_LENGTH, MIN_PASSWORD_LENGTH, signIn, signOut, updateName } from '../lib/session'
 import { createShareLink, listShareLinks, revokeShareLink, SHARE_EXPIRY_DAYS, shareUrl } from '../lib/shareLinks'
 import {
   ALLOW_PRIVATE,
@@ -26,7 +26,7 @@ import {
   webhookUrlProblem,
 } from '../lib/webhooks'
 import { type AppEnv, checkUploadRate, formatWait, requireUser } from '../middleware'
-import { GuidePage, GuidesPage, KeysPage, LoginPage, WebhooksPage } from '../views/pages'
+import { GuidePage, GuidesPage, KeysPage, LoginPage, ProfilePage, WebhooksPage } from '../views/pages'
 import { uploadSchema } from './guides'
 import {
   attachFiles,
@@ -53,7 +53,7 @@ const app = new Hono<AppEnv>()
 
 // This app is mounted at '/', so its middleware is scoped to the UI's own
 // paths: a bare app.use() would also run for /api requests that fall through.
-const PROTECTED = ['/', '/guides', '/guides/*', '/keys', '/keys/*', '/webhooks', '/webhooks/*']
+const PROTECTED = ['/', '/guides', '/guides/*', '/keys', '/keys/*', '/webhooks', '/webhooks/*', '/profile', '/profile/*']
 
 // Forms post with the session cookie, so reject posts from other sites
 const sameOrigin = csrf({
@@ -354,6 +354,54 @@ app.post('/webhooks/test', async (c) => {
       ? { kind: 'error', text: `The test event could not be delivered: ${problem}` }
       : { kind: 'success', text: 'Test event delivered.' }
   )
+})
+
+// ------------------------------------------------------------------ profile
+
+const passwordChanges = new RateLimiter(LOGIN_RATE_LIMIT, 60_000)
+
+const newName = z.string().trim().max(MAX_NAME_LENGTH, `The name is too long (${MAX_NAME_LENGTH} characters at most)`)
+
+const newPassword = z
+  .object({
+    currentPassword: z.string({ message: 'Enter your current password' }).min(1, 'Enter your current password'),
+    password: z
+      .string({ message: 'Enter a new password' })
+      .min(MIN_PASSWORD_LENGTH, `The new password is too short (${MIN_PASSWORD_LENGTH} characters at least)`),
+    passwordConfirm: z.string({ message: 'Confirm the new password' }),
+  })
+  .refine((f) => f.password === f.passwordConfirm, { message: 'The new passwords do not match' })
+
+app.get('/profile', (c) => c.html(<ProfilePage user={c.get('user')!} />))
+
+app.post('/profile', formLimit, async (c) => {
+  const parsed = newName.safeParse((await c.req.parseBody()).name)
+  if (!parsed.success) {
+    c.status(400)
+    return c.html(<ProfilePage user={c.get('user')!} notice={{ kind: 'error', text: parsed.error.issues[0]!.message }} />)
+  }
+  const user = await updateName(c.get('userId'), parsed.data)
+  return c.html(<ProfilePage user={user} notice={{ kind: 'success', text: 'Name saved.' }} />)
+})
+
+app.post('/profile/password', formLimit, async (c) => {
+  const user = c.get('user')!
+  const failed = (status: ContentfulStatusCode, text: string) => {
+    c.status(status)
+    return c.html(<ProfilePage user={user} notice={{ kind: 'error', text }} />)
+  }
+  const parsed = newPassword.safeParse(await c.req.parseBody())
+  if (!parsed.success) return failed(400, parsed.error.issues[0]!.message)
+
+  // Like signing in, so an open session can't be used to guess the password
+  const wait = passwordChanges.hit(user.id)
+  if (wait > 0) {
+    c.header('Retry-After', String(wait))
+    return failed(429, `Too many attempts. Try again in ${formatWait(wait)}.`)
+  }
+  const problem = await changePassword(c, user, parsed.data.currentPassword, parsed.data.password)
+  if (problem) return failed(400, problem)
+  return c.html(<ProfilePage user={user} notice={{ kind: 'success', text: 'Password changed.' }} />)
 })
 
 export default app

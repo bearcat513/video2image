@@ -409,7 +409,8 @@ an API key (see [Authentication](#authentication)); without one they return
 
 Interactive API docs (Swagger UI) are at **`/docs`**, generated from the
 OpenAPI 3.1 spec at `/api/openapi.json`. Click **Authorize**, paste an API key,
-and try requests from the page. The spec comes from the same Zod schemas that
+and try requests from the page. **Download openapi.json** saves the spec as a
+file. The spec comes from the same Zod schemas that
 validate requests (`@hono/zod-openapi`), so it can't drift from the code; it
 also works with client generators. Invalid input gets `400` with
 `{"error":"Validation failed","issues":[{"slot":"query","issues":[{"message":"…","path":"format"}]}]}`.
@@ -556,8 +557,9 @@ See [getting-started.md](.md/getting-started.md) for a full walkthrough.
 | `/guides/:id` | A guide: live progress or queue position while processing, errors with a **Retry** button, downloads (zip, PDF, transcript, video) and delete, then tabs for details (description, tags, related files), a screenshot gallery captioned with what was said, the transcript and share links. The URL hash opens a tab, e.g. `#details` |
 | `/keys` | Create and revoke API keys, with full or read-only access and an optional expiry. A new key is shown once |
 | `/webhooks` | Set the default webhook URL, see or replace the signing secret, send a test event |
+| `/profile` | Your user record; change your name or password. Changing the password ends your other sessions |
 | `/s/:token` | A guide shared with a link: read-only, no sign-in |
-| `/logout` | Sign out (a `POST`, from the button in the header) |
+| `/logout` | Sign out (a `POST`, from the profile menu in the header) |
 
 ## Project layout
 
@@ -567,10 +569,12 @@ src/
   app.ts               Hono app: /health, /api, OpenAPI spec and /docs, error handling, mounts the routes
   middleware.ts        API key and session checks, request logging, the upload rate limit
   routes/guides.ts     /api/guides endpoints, input validation and OpenAPI schemas (@hono/zod-openapi)
-  routes/web.tsx       Web UI routes: sign in, guides, files, share links, API keys, webhooks
+  routes/docs.tsx      The API docs page (/docs)
+  routes/web.tsx       Web UI routes: sign in, guides, files, share links, API keys, webhooks, profile
   routes/share.tsx     Public share pages (/s/:token)
   routes/shared.ts     What the API, web UI and share pages have in common: uploads, retries, files, progress stream
   views/layout.tsx     Page layout, styles, shared components
+  views/docs.tsx       The API docs page: Swagger UI in the app's layout and colors
   views/pages.tsx      Pages (hono/jsx)
   lib/pb.ts            PocketBase client, signed in as a superuser
   lib/schema.ts        Creates the PocketBase collections on startup
