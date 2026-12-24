@@ -122,8 +122,8 @@ describe('uploads', () => {
 
 describe('share links', () => {
   const token = 'a'.repeat(32)
-  const link = (fields = {}) => {
-    addGuide()
+  const link = (fields = {}, guide: Parameters<typeof addGuide>[0] = {}) => {
+    addGuide(guide)
     db.share_links!.push({ id: 'link00000000001', user: ALICE, guide: 'guide0000000001', token, expiresAt: '', revokedAt: '', lastViewedAt: '', ...fields })
     return app.request(`/s/${token}`)
   }
@@ -133,6 +133,13 @@ describe('share links', () => {
     expect(res.headers.get('X-Robots-Tag')).toContain('noindex')
     expect(await res.text()).not.toContain('/video')
     expect((await app.request(`/s/${token}/video`)).status).toBe(404)
+  })
+  test('show the description and tags, read-only', async () => {
+    const html = await (await link({}, { description: 'How to file an expense', tags: ['billing', 'onboarding'] })).text()
+    expect(html).toContain('<p class="description">How to file an expense</p>')
+    expect(html).toContain('<ul class="tags"><li>billing</li><li>onboarding</li></ul>')
+    expect(html).not.toContain('name="description"')
+    expect(html).not.toContain('/details"')
   })
   test('stop working when they expire', async () => {
     expect((await link({ expiresAt: '2020-01-01 00:00:00.000Z' })).status).toBe(404)
